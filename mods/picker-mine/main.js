@@ -9,6 +9,11 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, spaces, terminals, run, hc, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
 
+// Titles, not pickable rows.
+const HEADS = new Set(["head", "inboxhead"]);
+// The space-tree mod's inbox (shared): [{ id: tab id, at: ms it came in }].
+const INBOX = "space-tree.inbox";
+
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
 // Space colors, kept by space id in shared "space.colors": a theme
@@ -52,10 +57,10 @@ export default class Picker extends View {
     this.input = InputState.new({ placeholder: "Go to a tab, space or agent…" });
     this.input.on("change", (_e, cx) => {
       this.filter = this.input.value();
-      this.at = this.filter ? Math.max(0, this.rows().filter(r => r.kind !== "head").findIndex(r => r.kind === "ctx")) : 0;
+      this.at = this.filter ? Math.max(0, this.rows().filter(r => !HEADS.has(r.kind)).findIndex(r => r.kind === "ctx")) : 0;
       cx.notify();
     });
-    this.input.on("submit", (_e, cx) => this.go(this.rows().filter(r => r.kind !== "head")[this.at], cx));
+    this.input.on("submit", (_e, cx) => this.go(this.rows().filter(r => !HEADS.has(r.kind))[this.at], cx));
     this.input.focus();
     cx.timer.after(600, () => this.input.focus());
     this.at = null;
@@ -102,6 +107,17 @@ export default class Picker extends View {
     const top = (p) => Math.max(attention(p.w.status), ...p.ctxs.map((c) => attention(c.ctx.status)));
     busy.sort((a, b) => top(b) - top(a));
     const out = [];
+    // Inbox first, as the space-tree sidebar shows it: "needs you", then oldest.
+    const ctxOf = new Map(groups.flatMap((p) => p.ctxs.map((c) => [c.ctx.id, c])));
+    const raw = shared(INBOX);
+    const inbox = (Array.isArray(raw) ? raw : [])
+      .map((e) => ({ e, c: ctxOf.get(e.id) }))
+      .filter((x) => x.c)
+      .sort((a, b) => (b.c.ctx.status === "blocked") - (a.c.ctx.status === "blocked") || a.e.at - b.e.at);
+    if (inbox.length) {
+      out.push({ kind: "inboxhead", count: inbox.length });
+      for (const { c } of inbox) out.push({ kind: "ctx", ...c, inbox: true });
+    }
     const add = (p) => {
       out.push({ kind: "head", w: p.w });
       for (const c of p.ctxs) out.push({ kind: "ctx", ...c });
@@ -120,7 +136,7 @@ export default class Picker extends View {
   go(r, cx) {
     if (!r) return;
     if (r.kind === "earlier") {
-      this.at = this.rows().filter(r => r.kind !== "head").findIndex(r => r.kind === "earlier");
+      this.at = this.rows().filter(r => !HEADS.has(r.kind)).findIndex(r => r.kind === "earlier");
       this.showEarlier = !this.showEarlier;
       this.input.focus();
       cx.notify();
@@ -140,12 +156,11 @@ export default class Picker extends View {
   render() {
     const t = theme();
     const rows = this.rows();
-    const pickable = rows.filter((r) => r.kind !== "head");
-    // Opens on where you are.
-    // Opens on the most urgent tab when one wants you, so Enter goes straight there.
+    const pickable = rows.filter((r) => !HEADS.has(r.kind));
+    // Opens on the first inbox tab, else the most urgent tab when one wants you, so Enter goes straight there.
     if (this.at === null) {
       const first = pickable.findIndex((r) => r.kind === "ctx");
-      const urgent = first >= 0 && attention(pickable[first].ctx.status) > 0;
+      const urgent = first >= 0 && (pickable[first].inbox || attention(pickable[first].ctx.status) > 0);
       this.at = urgent ? first : Math.max(0, pickable.findIndex((r) => r.kind === "ctx" && r.w.active && r.ctx.active));
     }
     this.at = Math.min(this.at, pickable.length - 1);
@@ -153,7 +168,7 @@ export default class Picker extends View {
     // One continuous strip: each row (and the group title before it) at a fixed
     // y. Scrolling moves the strip only as far as it takes to keep the selected
     // row in view, so the arrows can't run the selection off the list.
-    const H = { head: 29, earlier: 35, new: 36, ctx: 32, space: 32 };
+    const H = { head: 29, inboxhead: 29, earlier: 35, new: 36, ctx: 32, space: 32 };
     const tops = [];
     let y = 0;
     rows.forEach((r) => { tops.push(y); y += H[r.kind] ?? 32; });
@@ -186,6 +201,11 @@ export default class Picker extends View {
           .text_color(t.dim)
           .child(h_flex().size(18).rounded(5).bg(spaceColor(t, r.w)).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...r.w.name][0]?.toUpperCase() ?? "?"))
           .child(r.w.name);
+      }
+      if (r.kind === "inboxhead") {
+        return h_flex().px(10).pt(10).pb(3).gap(6).items_center().text_size(11).font_semibold()
+          .child(div().text_color(t.foreground).child("Inbox"))
+          .child(div().text_color(t.dim).child(String(r.count)));
       }
       if (r.kind === "earlier") {
         return h_flex()
@@ -226,7 +246,7 @@ export default class Picker extends View {
       const who = r.mine.map((a) => a.program?.name ?? "agent").join(" · ");
       const here = r.w.active && r.ctx.active;
       return h_flex()
-        .id(`pk-${r.ctx.id}`)
+        .id(`pk-${r.inbox ? "in-" : ""}${r.ctx.id}`)
         .mx(4)
         .px(10)
 .h(32)
@@ -238,6 +258,9 @@ export default class Picker extends View {
         .hover((s) => s.bg(t.hover))
         .on_click(() => this.go(r))
         .child(this.glyph(t, r.ctx.status))
+        .when(Boolean(r.inbox), (el) => el
+          .child(h_flex().size(14).flex_none().rounded(4).bg(spaceColor(t, r.w)).items_center().justify_center().text_size(9).font_bold().text_color("#ffffff").child([...r.w.name][0]?.toUpperCase() ?? "?"))
+          .child(div().flex_none().max_w(140).truncate().text_color(t.muted).child(`${r.w.name} \u00b7`)))
         .child(div().flex_1().truncate().text_color(t.foreground).when(here, (d) => d.font_semibold()).child(r.ctx.name))
         .when(r.ctx.status === "blocked", (el) => el.child(div().text_size(11).text_color(t.blocked).child("needs you")))
         .when(r.ctx.status === "done", (el) => el.child(div().text_size(11).text_color(t.done).child("finished")))
