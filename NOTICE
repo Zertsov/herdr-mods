@@ -1,0 +1,13 @@
+herdr-mods
+Copyright 2026 Zertsov
+
+This product includes software adapted from Herdr (https://herdr.dev),
+licensed under the Apache License, Version 2.0:
+
+- layouts/mitch.json: a modified copy of Herdr's shipped `main` layout.
+- mods/picker-mine: a modified copy of Herdr's shipped `picker` mod.
+- mods/space-tree: includes helpers adapted from Herdr's shipped `agents`
+  and `spaces` mods (lead panes, title cleanup, space colors, status marks).
+
+These files were changed from the originals; see each file's header and the
+git history of this repository.

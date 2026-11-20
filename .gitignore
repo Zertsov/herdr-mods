@@ -1,0 +1,23 @@
+# This repo's working tree is Herdr.app's home (~/.config/herdr-app), so the app
+# runs these files directly. Track only what is listed here; everything else in
+# the home (Herdr's shipped mods and layouts, state, data/) stays untracked.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/NOTICE
+!/install.sh
+!/keys.json
+
+!/layouts/
+/layouts/*
+!/layouts/mitch.json
+
+!/mods/
+/mods/*
+!/mods/space-tree/
+!/mods/limits/
+!/mods/picker-mine/
+# Written by the app into every mod folder.
+/mods/*/gpui-kit.d.ts
+/mods/*/jsconfig.json

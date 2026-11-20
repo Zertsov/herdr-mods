@@ -1,0 +1,44 @@
+# herdr-mods
+
+My mods, layout and keys for [Herdr](https://herdr.dev) (the desktop app, `herdr-app`).
+
+The repo's working tree **is** Herdr.app's home (`~/.config/herdr-app`). A `.gitignore`
+keeps git to the files below, so the app runs the tracked files directly and reloads them
+on save: no copies, no symlinks, no drift. (Symlinks don't work for this: the app's file
+watcher sees a change to the link, not to the file behind it.)
+
+## What's in it
+
+| Path | What it does |
+|---|---|
+| `layouts/mitch.json` | The shipped `main` layout, with one `space-tree` list in place of Spaces + Agents, and `limits` above the footer. |
+| `mods/space-tree` | Spaces as folders with their tabs inside. Tab rows show the agent, status, pane count, and a git line (worktree, branch, PR state). **Inbox**: tabs that turn blocked or done go in, stay when viewed, leave on ✓, `ctrl-b d`, or when they work again. **Pinned** tabs sit on top. |
+| `mods/limits` | Weekly plan limits as bars: Claude (all models and each model-scoped limit, orange) and Codex (white). Click to refresh, hover for the reset time. |
+| `mods/picker-mine` | The shipped picker (`cmd-p`), with tabs that need you (blocked, then done) first. |
+| `keys.json` | Herdr's defaults plus tmux-style `ctrl-b` sequences from the herdr TUI (`ctrl-b c`, `v`, `-`, `h/j/k/l`, `shift-t`, …) and `ctrl-b d` to resolve the shown tab. |
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Zertsov/herdr-mods/main/install.sh | bash
+# or, from any clone:  ./install.sh   (--no-switch: don't switch the open app's layout)
+```
+
+The first run turns `~/.config/herdr-app` into a checkout of this repo (fetch over https,
+push over ssh) and moves any file it would replace to `.herdr-mods-backup/<time>/`.
+Later runs `git pull --ff-only`. Work on it in place: `cd ~/.config/herdr-app && git status`.
+
+## Needs
+
+- **Git line:** `git`, and `gh` logged in for PR state. For Claude Code agents, the folder
+  comes from Claude Code's own session files (`~/.claude/sessions/<pid>.json` and the
+  transcript's latest `cwd`), because the agent's terminal stays where it started.
+- **Limits:** a Claude Code login (macOS keychain, `Claude Code-credentials`) and a Codex login
+  (`~/.codex/auth.json`). Tokens are read at each refresh, sent only to their own API, never
+  stored and never refreshed here. The usage endpoints (`api.anthropic.com/api/oauth/usage`,
+  `chatgpt.com/backend-api/wham/usage`) are the ones the CLIs use and are not documented, so
+  they can change.
+
+## License
+
+Apache-2.0 (see `LICENSE` and `NOTICE`). Parts are adapted from Herdr's shipped mods and layout.
