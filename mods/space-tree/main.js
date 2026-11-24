@@ -4,10 +4,10 @@
 // Chevron folds a space, its name shows it, right-click opens Herdr's menus.
 // Helpers marked "from mods/agents" / "shipped mods" are adapted from Herdr's own mods (Apache-2.0).
 //
-// Inbox: a tab goes in when it turns blocked ("Needs you") or done (the blue dot).
-// Looking at it does not take it out (done turns idle, the tab stays). It leaves
-// when resolved (the check, or "space-tree.resolve" in keys.json for the shown tab)
-// or when it works again (you answered it or gave it a new prompt).
+// Snoozed: tabs put away to come back to later (the clock on a row, or
+// "space-tree.snooze" in keys.json for the shown tab). A snoozed tab leaves the
+// tree and Pinned and waits in a folding section at the bottom, above the weekly
+// limits. Only you wake it (the x, or the key again); closing the tab drops it.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
@@ -18,12 +18,7 @@ const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b
 const PALETTE = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 const PINS = "space-tree.pins"; // shared: tab ids, in pin order
-const INBOX = "space-tree.inbox"; // shared: [{ id: tab id, at: ms it came in }]
-// shared: { tab id: the status it had when resolved }. Keeps a resolved tab out
-// while it stays in that status; any other status clears it, so the next
-// blocked/done brings the tab back.
-const DISMISSED = "space-tree.dismissed";
-const WANTS = (st) => st === "blocked" || st === "done";
+const SNOOZED = "space-tree.snoozed"; // shared: [{ id: tab id, at: ms it was snoozed }]
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -164,6 +159,7 @@ function spaceColors(sp) {
 export default class SpaceTree extends View {
   init(_props, cx) {
     try { this.folded = new Set(JSON.parse(localStorage.getItem("folded") ?? "[]")); } catch { this.folded = new Set(); }
+    try { this.snoozeOpen = localStorage.getItem("snoozeOpen") !== "false"; } catch { this.snoozeOpen = true; }
     this.hovered = null;
     this.scroll = ScrollHandle.new();
     cx.timer.every(30000, (cx) => cx.notify()); // keeps the "5m" times fresh
@@ -173,13 +169,13 @@ export default class SpaceTree extends View {
       this.lookAll(cx);
       cx.timer.every(LOOK_EVERY, (cx) => this.lookAll(cx));
     }
-    // Key commands from keys.json ("ctrl-b d": "space-tree.resolve").
+    // Key commands from keys.json ("ctrl-b d": "space-tree.snooze").
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "resolve") {
+        if (c === "snooze") {
           const tab = spaces().find((w) => w.active)?.tabs.find((tab) => tab.active);
-          if (tab) this.resolve(tab);
+          if (tab) this.toggleSnooze(tab.id);
         }
         cx.notify();
       }
@@ -235,44 +231,30 @@ export default class SpaceTree extends View {
         .child(`#${info.pr.number} ${look.word}`)));
   }
 
-  inbox() {
-    const v = shared(INBOX);
+  snoozed() {
+    const v = shared(SNOOZED);
     return Array.isArray(v) ? v : [];
   }
 
-  dismissed() {
-    const v = shared(DISMISSED);
-    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  toggleSnooze(id) {
+    const s = this.snoozed();
+    setShared(SNOOZED, s.some((e) => e.id === id) ? s.filter((e) => e.id !== id) : [...s, { id, at: Date.now() }]);
   }
 
-  resolve(tab) {
-    setShared(INBOX, this.inbox().filter((e) => e.id !== tab.id));
-    if (WANTS(tab.status)) setShared(DISMISSED, { ...this.dismissed(), [tab.id]: tab.status });
+  // Drops closed tabs, but only once every machine's tabs are known (a remote
+  // machine still loading would look like its tabs were closed).
+  pruneSnoozed(tabIds) {
+    const s = this.snoozed();
+    if (!machines().every((m) => m.layout === "ready")) return s;
+    const kept = s.filter((e) => tabIds.has(e.id));
+    if (kept.length !== s.length) setShared(SNOOZED, kept);
+    return kept;
   }
 
-  // Applies the inbox rules to the tabs as they are now; writes only on a change.
-  syncInbox(sp) {
-    const tabs = new Map(sp.flatMap((w) => w.tabs.map((tab) => [tab.id, tab])));
-    let inbox = this.inbox(), inboxChanged = false;
-    const dismissed = { ...this.dismissed() };
-    let dismissedChanged = false;
-    for (const tab of tabs.values()) {
-      const st = tab.status;
-      if (dismissed[tab.id] && dismissed[tab.id] !== st) { delete dismissed[tab.id]; dismissedChanged = true; }
-      const inIt = inbox.some((e) => e.id === tab.id);
-      if (WANTS(st) && !inIt && !dismissed[tab.id]) { inbox = [...inbox, { id: tab.id, at: Date.now() }]; inboxChanged = true; }
-      if (st === "working" && inIt) { inbox = inbox.filter((e) => e.id !== tab.id); inboxChanged = true; }
-    }
-    // Closed tabs go, but only once every machine's tabs are known (a remote
-    // machine still loading would look like its tabs were closed).
-    if (machines().every((m) => m.layout === "ready")) {
-      const kept = inbox.filter((e) => tabs.has(e.id));
-      if (kept.length !== inbox.length) { inbox = kept; inboxChanged = true; }
-      for (const id of Object.keys(dismissed)) if (!tabs.has(id)) { delete dismissed[id]; dismissedChanged = true; }
-    }
-    if (inboxChanged) setShared(INBOX, inbox);
-    if (dismissedChanged) setShared(DISMISSED, dismissed);
-    return inbox;
+  foldSnoozed(cx) {
+    this.snoozeOpen = !this.snoozeOpen;
+    try { localStorage.setItem("snoozeOpen", String(this.snoozeOpen)); } catch {}
+    cx.notify();
   }
 
   pins() {
@@ -338,8 +320,8 @@ export default class SpaceTree extends View {
         .child(svg("mods/workspace-chrome/plus.svg").size(12))));
   }
 
-  // section: "inbox" | "pinned" | null (under its space). Outside its space a row
-  // names the space too. An inbox row times from when it came in, and has a check.
+  // section: "snoozed" | "pinned" | null (under its space). Outside its space a row
+  // names the space too. A snoozed row times from when it was snoozed.
   tabRow(t, w, tab, lead, { section = null, pinned, fill, now, entry = null }) {
     const full = section !== null;
     const id = `tab-${section ?? "sp"}-${tab.id}`;
@@ -354,7 +336,9 @@ export default class SpaceTree extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); act(); this.hovered = null; cx.notify(); })
       .child(svg(`mods/workspace-chrome/${glyph}.svg`).size(13));
     const pin = button("pin", pinned ? "pin-off" : "pin", pinned ? "Unpin" : "Pin to the top", () => this.togglePin(tab.id));
-    const check = button("done", "check", "Resolve: take it out of the inbox", () => this.resolve(tab));
+    const snooze = section === "snoozed"
+      ? button("wake", "x", "Wake: put it back in its space", () => this.toggleSnooze(tab.id))
+      : button("snooze", "clock", "Snooze: put it away to come back to later", () => this.toggleSnooze(tab.id));
     const info = this.git?.[tab.id];
     return h_flex()
       .id(id)
@@ -381,7 +365,7 @@ export default class SpaceTree extends View {
         .when(Boolean(info), (el) => el.child(this.gitLine(t, info, id))))
       .when(tab.panes > 1, (el) => el.child(h_flex().flex_none().gap(2).items_center().text_size(10.5).text_color(t.dim)
         .child(svg("mods/workspace-chrome/square.svg").size(10)).child(String(tab.panes))))
-      .when(this.hovered === id, (el) => el.child(pin).when(section === "inbox", (el) => el.child(check)))
+      .when(this.hovered === id, (el) => el.child(snooze).when(section !== "snoozed", (el) => el.child(pin)))
       .when(this.hovered !== id && Boolean(since), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(since)))
       .child(this.status(t, tab.status) ?? div());
   }
@@ -410,18 +394,23 @@ export default class SpaceTree extends View {
     const leads = leadPanes(panes());
     const pins = this.pins();
     const where = new Map(sp.flatMap((w) => w.tabs.map((tab) => [tab.id, { w, tab }])));
-    const pinned = pins.map((id) => where.get(id)).filter(Boolean);
-    const isPinned = new Set(pinned.map((p) => p.tab.id));
-    // Inbox: "Needs you" first, then oldest first (a queue).
-    const inbox = this.syncInbox(sp)
+    // Snoozed tabs show only in their section, in the order they were snoozed.
+    const snoozed = this.pruneSnoozed(new Set(where.keys()))
       .map((e) => ({ ...where.get(e.id), entry: e }))
-      .filter((r) => r.tab)
-      .sort((a, b) => (b.tab.status === "blocked") - (a.tab.status === "blocked") || a.entry.at - b.entry.at);
+      .filter((r) => r.tab);
+    const isSnoozed = new Set(snoozed.map((r) => r.tab.id));
+    const pinned = pins.map((id) => where.get(id)).filter((p) => p && !isSnoozed.has(p.tab.id));
+    const isPinned = new Set(pinned.map((p) => p.tab.id));
+    const away = (tab) => isPinned.has(tab.id) || isSnoozed.has(tab.id);
 
     // agent.next / agent.prev walk the list in the order it shows.
     const byTab = new Map();
     for (const a of agents()) byTab.set(a.tab, [...(byTab.get(a.tab) ?? []), a.address]);
-    const order = [...pinned.map((p) => p.tab.id), ...sp.flatMap((w) => w.tabs.filter((tab) => !isPinned.has(tab.id)).map((tab) => tab.id))];
+    const order = [
+      ...pinned.map((p) => p.tab.id),
+      ...sp.flatMap((w) => w.tabs.filter((tab) => !away(tab)).map((tab) => tab.id)),
+      ...snoozed.map((r) => r.tab.id),
+    ];
     setAgentOrder(order.flatMap((id) => byTab.get(id) ?? []));
 
     const rows = [];
@@ -431,11 +420,6 @@ export default class SpaceTree extends View {
       const heading = (text, count, color) => h_flex().px(8).pt(4).h(24).gap(6).flex_none().items_center().text_size(11).font_medium()
         .child(div().text_color(color).child(text))
         .when(count !== null, (el) => el.child(div().text_color(t.dim).child(String(count))));
-      if (inbox.length) {
-        rows.push(heading("Inbox", inbox.length, inbox.some((r) => r.tab.status === "blocked") ? t.blocked : t.foreground));
-        for (const { w, tab, entry } of inbox) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { section: "inbox", pinned: isPinned.has(tab.id), fill: fillOf(w), now, entry }));
-        rows.push(div().h(8).flex_none());
-      }
       if (pinned.length) {
         rows.push(heading("Pinned", null, t.dim));
         for (const { w, tab } of pinned) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { section: "pinned", pinned: true, fill: fillOf(w), now }));
@@ -443,7 +427,7 @@ export default class SpaceTree extends View {
       }
       for (const w of sp) {
         const open = !this.folded.has(w.id);
-        const mine = w.tabs.filter((tab) => !isPinned.has(tab.id));
+        const mine = w.tabs.filter((tab) => !away(tab));
         rows.push(this.spaceRow(t, w, fillOf(w), open, mine.length));
         if (open) for (const tab of mine) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { pinned: false, fill: fillOf(w), now }));
       }
@@ -460,6 +444,25 @@ export default class SpaceTree extends View {
           .child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .child(v_flex().id("st-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).gap(1)
         .overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
-        .children(rows));
+        .children(rows))
+      .when(!collapsed && snoozed.length > 0, (el) => el.child(this.snoozeSection(t, snoozed, { pins, leads, fillOf, now })));
+  }
+
+  // Folding section under the list (so it sits on top of the weekly limits).
+  snoozeSection(t, snoozed, { pins, leads, fillOf, now }) {
+    const open = this.snoozeOpen;
+    const loud = snoozed.find((r) => r.tab.status === "blocked" || r.tab.status === "done")?.tab.status;
+    return v_flex().flex_none().px(8).pb(6).border_t(1).border_color(t.border)
+      .child(h_flex().id("snz-head").h(30).px(4).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.foldSnoozed(cx))
+        .child(div().p(3).flex_none().text_color(t.dim).child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11)))
+        .child(svg("mods/workspace-chrome/clock.svg").size(12).flex_none().text_color(t.muted))
+        .child(div().flex_1().text_size(11.5).font_medium().text_color(t.muted).child("Snoozed"))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(String(snoozed.length)))
+        .when(!open && Boolean(loud), (el) => el.child(this.status(t, loud, true))))
+      .when(open, (el) => el.child(v_flex().id("snz-list").max_h(240).min_h(0).gap(1).overflow_y_scroll()
+        .children(snoozed.map(({ w, tab, entry }) => this.tabRow(t, w, tab, leads.get(tab.id),
+          { section: "snoozed", pinned: pins.includes(tab.id), fill: fillOf(w), now, entry })))));
   }
 }
