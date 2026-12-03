@@ -8,7 +8,7 @@ import { exec } from "herdr";
 const GH = ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
 const DAY = 86400000;
 
-const FIELDS = `number title url state isDraft isCrossRepository author { login } baseRefName headRefName headRefOid
+const FIELDS = `number title url state isDraft isCrossRepository authorAssociation author { login } baseRefName headRefName headRefOid
   mergeable mergeStateStatus reviewDecision repository { nameWithOwner name owner { login } }
   statusCheckRollup { state }`;
 const SEARCH = `query($q: String!) { search(query: $q, type: ISSUE, first: 50) {
@@ -64,7 +64,13 @@ const toPr = (n) => ({
   repoName: n.repository.name,
   owner: n.repository.owner.login,
   fork: n.isCrossRepository, // head branch lives in a fork: its name says nothing here
+  association: n.authorAssociation, // OWNER | MEMBER | COLLABORATOR | CONTRIBUTOR | NONE | ...
 });
+
+// A PR whose code an agent may run with no permission prompts: a branch in the
+// repo itself (not a fork), by an org member or owner. Anything else could plant
+// instructions (CLAUDE.md, comments, .claude/ settings) for the review agent.
+export const trusted = (pr) => !pr.fork && (pr.association === "MEMBER" || pr.association === "OWNER");
 
 const search = async (q) => (await graphql(SEARCH, { q })).search.nodes.filter((n) => n?.url).map(toPr);
 

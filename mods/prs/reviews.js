@@ -5,13 +5,16 @@
 // and the review ran in the mono root). Cleanup only ever deletes under REVIEWS.
 
 import { exec, home, shared, setShared, spaces } from "herdr";
-import { notFound } from "./github.js";
+import { notFound, trusted } from "./github.js";
 
 export const KEY = "prs.reviews";
 export const MONO = `${home()}/git/mono`;
 export const REVIEWS = `${MONO}/workspaces/reviews`;
 const SPACE = "Reviews";
+// Trusted PRs (github.js trusted()) skip permission prompts like Mitch's own
+// Reviews tabs; any other PR gets plain Claude, which asks before commands and writes.
 const AGENT = ["claude", "--dangerously-skip-permissions"];
+const AGENT_UNTRUSTED = ["claude"];
 const FETCH_TIMEOUT = 300000;
 
 export const records = () => {
@@ -84,7 +87,7 @@ async function herdr(command, args) {
 // `agent` overrides argv/task (a cheap model and harmless task for testing).
 export async function launch(pr, dir, agent = null) {
   const name = `#${pr.number} ${pr.repoName}`;
-  const argv = agent?.argv ?? AGENT, task = agent?.task ?? `/code-review ${pr.url}`;
+  const argv = agent?.argv ?? (trusted(pr) ? AGENT : AGENT_UNTRUSTED), task = agent?.task ?? `/code-review ${pr.url}`;
   const space = spaces().find((s) => s.name === SPACE && !s.machine);
   const made = space
     ? await herdr("tab.new", { space: space.id, name, folder: dir, argv, task, focus: false })

@@ -7,7 +7,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { exec, run, theme, checking } from "herdr";
-import { fetchLists, fetchByUrl, prState, newCommits, stacks, chipKind } from "./github.js";
+import { fetchLists, fetchByUrl, prState, newCommits, stacks, chipKind, trusted } from "./github.js";
 import { records, start, cleanup, tabOf } from "./reviews.js";
 
 const EVERY = 2 * 60000;
@@ -227,6 +227,9 @@ export default class Prs extends View {
           .child(div().flex_1())
           .when(Boolean(busy), (el) => el.child(h_flex().flex_none().gap(4).items_center()
             .child(svg(icon("spinner")).size(11).text_color(t.working).spin(900)).child(busy)))
+          .when(others && !trusted(pr), (el) => el.child(div().id(`untrusted-${pr.url}`).flex_none().text_size(10.5).text_color(t.dim)
+            .tooltip(`${pr.fork ? "From a fork" : `Author is ${String(pr.association ?? "unknown").toLowerCase()}`}: the review agent asks before commands and writes`)
+            .child("untrusted")))
           .when(!busy && others && (!rec || again), (el) => el.child(div().id(`review-${pr.url}`).flex_none().h(20).px(8).flex().items_center()
             .rounded(6).bg(t.solid).text_color(t.solid_foreground).text_size(11)
             .on_mouse_down("left", stop)
