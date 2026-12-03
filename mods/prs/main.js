@@ -5,9 +5,9 @@
 // that tab. Refreshes on mount, on the refresh button, and every 2 minutes.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
 import { exec, run, theme, checking } from "herdr";
-import { fetchLists, fetchByUrl, prState, newCommits, stacks, chipKind, trusted } from "./github.js";
+import { fetchLists, fetchByUrl, prState, newCommits, stacks, chipKind, trusted, matches } from "./github.js";
 import { records, start, cleanup, tabOf } from "./reviews.js";
 
 const EVERY = 2 * 60000;
@@ -65,6 +65,9 @@ export default class Prs extends View {
     this.moved = {}; // url -> { key: "old..new", n: new commits | null }
     this.note = null; // the footer's last cleanup result
     this.mergedOpen = localStorage.getItem("mergedOpen") === "true";
+    this.query = "";
+    this.search = InputState.new({ placeholder: "Filter: #number, title, repo, author" });
+    this.search.on("change", (_e, cx) => { this.query = this.search.value(); cx.notify(); });
     if (checking()) return;
     this.refresh(cx);
     cx.timer.every(EVERY, (cx) => this.refresh(cx));
@@ -204,13 +207,13 @@ export default class Prs extends View {
         .child("open tab").child(svg(icon("arrow-up-right")).size(10))));
   }
 
-  row(pr, t, login) {
+  row(pr, t, login, faded = false) {
     const look = stateLook(pr), kind = chipKind(pr), chip = chipLook(kind, t);
     const rec = records()[pr.url], busy = this.busy[pr.url], failed = this.failed[pr.url];
     const others = pr.author !== login && pr.state === "OPEN";
     const again = rec && (rec.head !== pr.sha || !tabOf(rec));
     const detail = `mergeable ${pr.mergeable} · merge state ${pr.mergeState} · checks ${pr.ci ?? "none"} · review ${pr.review ?? "none"}`;
-    return h_flex().id(`row-${pr.url}`).w_full().px(8).py(5).gap(8).items_start().rounded(7).cursor_pointer()
+    return h_flex().id(`row-${pr.url}`).w_full().when(faded, (el) => el.opacity(0.4)).px(8).py(5).gap(8).items_start().rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_click(() => exec("open", [pr.url]))
       .child(svg(icon(look.icon)).size(15).mt(2).flex_none().text_color(look.color))
@@ -248,13 +251,17 @@ export default class Prs extends View {
       .child(v_flex().flex_1().min_w(0)
         .child(h_flex().h(18).px(8).gap(6).items_center().text_size(10.5).text_color(t.dim)
           .child(`stack (${members.length})`).child(`· ${bottom.repoName}`).child(`· on ${bottom.base}`))
-        .children(members.map((m) => this.row(m.pr, t, login))));
+        // A filter keeps the whole stack for context and fades the PRs it did not match.
+        .children(members.map((m) => this.row(m.pr, t, login, !matches(m.pr, this.query)))));
   }
 
-  section(key, title, groups, t, login) {
-    const count = groups.reduce((n, g) => n + g.length, 0);
-    if (key === "tracked" && !count) return null;
-    const folds = key === "merged", open = !folds || this.mergedOpen;
+  section(key, title, all, t, login) {
+    const filtering = Boolean(this.query.trim());
+    const groups = filtering ? all.filter((g) => g.some((m) => matches(m.pr, this.query))) : all;
+    const count = groups.reduce((n, g) => n + g.filter((m) => matches(m.pr, this.query)).length, 0);
+    if ((key === "tracked" || filtering) && !count) return null;
+    // While filtering, Merged opens so its matches show; the saved fold is untouched.
+    const folds = key === "merged" && !filtering, open = !folds || this.mergedOpen;
     return v_flex().w_full()
       .child(h_flex().id(`sec-${key}`).h(26).mt(4).px(8).gap(6).items_center().text_size(11).font_semibold().text_color(t.muted)
         .when(folds, (el) => el.cursor_pointer().rounded(6).hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
@@ -279,6 +286,8 @@ export default class Prs extends View {
             .tooltip(this.error).child(`Refresh failed: ${this.error}`)] : []),
           ...SECTIONS.map(([key, title]) => this.section(key, title, groups[key], t, d.login)).filter(Boolean),
         ];
+    if (d && this.query.trim() && !SECTIONS.some(([key]) => groups[key].some((g) => g.some((m) => matches(m.pr, this.query)))))
+      body.push(div().px(10).py(8).text_size(12).text_color(t.dim).child(`No PRs match "${this.query.trim()}"`));
     return v_flex().id("prs").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
@@ -291,6 +300,14 @@ export default class Prs extends View {
           .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Refresh")
           .on_click((_e, cx) => this.refresh(cx))
           .child(this.loading ? svg(icon("refresh")).size(14).spin(900) : svg(icon("refresh")).size(14))))
+      .child(h_flex().flex_none().h(40).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(div().id("prs-search").flex_1().min_w(0).h(28).px(8).flex().items_center().rounded(7).border_1()
+          .border_color(this.query ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.search).h_full().text_size(12).text_color(t.foreground)))
+        .when(Boolean(this.query), (el) => el.child(div().id("prs-search-clear").size(24).flex().items_center().justify_center()
+          .rounded(6).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Clear filter")
+          .on_click((_e, cx) => { this.search.set_value(""); this.query = ""; cx.notify(); })
+          .child("×"))))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("prs-list").absolute().inset_0().overflow_y_scroll().p(6).pb(10).children(body))
         .child(Scrollbar.vertical("prs-list").absolute().inset_0()))

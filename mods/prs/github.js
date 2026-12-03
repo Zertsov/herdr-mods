@@ -110,6 +110,17 @@ export async function newCommits(repo, from, to) {
   }
 }
 
+// The filter box: digits (with or without "#") match PR numbers that start with
+// them, so "249" finds #24914 and #24928; any other text matches the title, repo
+// or author, case ignored. An empty query matches everything.
+export function matches(pr, query) {
+  const q = query.trim().toLowerCase().replace(/^#$/, ""); // a lone "#" is a number not typed yet
+  if (!q) return true;
+  const digits = q.match(/^#?(\d+)$/);
+  if (digits) return String(pr.number).startsWith(digits[1]);
+  return `${pr.title}\n${pr.repoName}\n${pr.author}`.toLowerCase().includes(q);
+}
+
 // Stacks: within one repo, PR A sits on PR B when A's base branch is B's head
 // branch. Returns groups in first-seen order; each group lists its PRs bottom
 // first (depth-first, so a branching stack keeps each branch together), with
