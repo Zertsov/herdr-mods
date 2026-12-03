@@ -142,12 +142,20 @@ async function launch(pr, dir, cfg, agent = null) {
 // what it learned; otherwise a new tab opens.
 export async function start(pr, step, agent) {
   const cfg = await config();
-  const rec = records()[pr.url];
+  const rec = records()[pr.url], old = rec ? tabOf(rec) : null;
+  // Moving the worktree under a busy agent, or typing into its prompt, breaks its
+  // review. Checked on the whole tab, whatever runs in it.
+  if (old && (old.tab.status === "working" || old.tab.status === "blocked")) throw new Error("the review in its tab is not finished");
   // Reuse only the Claude started with the permissions this PR gets now: a PR that
   // lost trust since (author left the org) must not reach a Claude that skips prompts.
   const pane = rec && !agent?.argv && rec.trusted === trusted(pr) ? agentPane(rec) : null;
-  // Moving the worktree under a busy agent, or typing into its prompt, breaks its review.
-  if (pane?.status === "working" || pane?.status === "blocked") throw new Error("the review in its tab is not finished");
+  // Any other old tab closes before the worktree moves, so no agent started with other
+  // permissions is left beside the new head. The last tab of a space would close the
+  // space: refuse instead.
+  if (old && !pane) {
+    if (old.space.tabs.length <= 1) throw new Error("close the old review tab first: it is the last tab of its space");
+    run("tab.close", { id: rec.tab });
+  }
   const { dir, repo, head, made } = await prepare(pr, step, cfg);
   if (pane && dir === rec.dir) {
     step("Sending to agent…");
@@ -167,7 +175,7 @@ export async function start(pr, step, agent) {
   }
   const { tab, terminal, space } = opened;
   save({ ...records(), [pr.url]: { tab, terminal, trusted: agent?.argv ? null : trusted(pr), space, head, at: Date.now(), dir, repo } });
-  // Claude exited in the old tab and only its shell is left: the new tab replaces it.
+  // A reused agent whose worktree moved (config changed): the new tab replaces it.
   if (rec && rec.tab !== tab) closeTab(rec);
 }
 
