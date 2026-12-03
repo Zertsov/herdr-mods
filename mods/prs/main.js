@@ -64,7 +64,11 @@ export default class Prs extends View {
     this.failed = {}; // url -> why the last start failed
     this.moved = {}; // url -> { key: "old..new", n: new commits | null }
     this.note = null; // the footer's last cleanup result
-    this.mergedOpen = localStorage.getItem("mergedOpen") === "true";
+    // Folded sections by key, saved. Merged starts folded (an older "mergedOpen" carries over).
+    try { this.folded = JSON.parse(localStorage.getItem("folded") ?? "null"); } catch { this.folded = null; }
+    if (!this.folded || typeof this.folded !== "object") this.folded = { merged: localStorage.getItem("mergedOpen") !== "true" };
+    // The org chip: "all", or one GitHub owner login. Saved.
+    this.org = localStorage.getItem("org") || "all";
     this.query = "";
     this.search = InputState.new({ placeholder: "Filter: #number, title, repo, author" });
     this.search.on("change", (_e, cx) => { this.query = this.search.value(); cx.notify(); });
@@ -109,6 +113,29 @@ export default class Prs extends View {
     if (!d) return [];
     for (const p of [...d.mine, ...d.review, ...d.tracked, ...d.merged]) if (!out.has(p.url)) out.set(p.url, p);
     return [...out.values()];
+  }
+
+  // A PR shows when it matches the filter box and the org chip.
+  visible(pr) {
+    return matches(pr, this.query) && (this.org === "all" || pr.owner.toLowerCase() === this.org.toLowerCase());
+  }
+
+  // [owner, count] for the org chips: every owner in the lists (so chips don't
+  // jump while typing), counting open PRs that match the filter box. Your own
+  // account first so personal PRs never sink below work ones, then by count,
+  // then by name. A chosen org with no PRs left stays listed so it can be switched off.
+  orgs() {
+    const counts = new Map(), login = this.data?.login ?? "";
+    for (const p of this.all()) counts.set(p.owner, (counts.get(p.owner) ?? 0) + (p.state === "OPEN" && matches(p, this.query) ? 1 : 0));
+    if (this.org !== "all" && ![...counts.keys()].some((o) => o.toLowerCase() === this.org.toLowerCase())) counts.set(this.org, 0);
+    return [...counts.entries()].sort(([a, n], [b, m]) =>
+      (b === login) - (a === login) || m - n || a.localeCompare(b));
+  }
+
+  setOrg(org, cx) {
+    this.org = org;
+    localStorage.setItem("org", org);
+    cx.notify();
   }
 
   // Stack groups per section. A stack goes to the section of its first open
@@ -252,27 +279,43 @@ export default class Prs extends View {
         .child(h_flex().h(18).px(8).gap(6).items_center().text_size(10.5).text_color(t.dim)
           .child(`stack (${members.length})`).child(`· ${bottom.repoName}`).child(`· on ${bottom.base}`))
         // A filter keeps the whole stack for context and fades the PRs it did not match.
-        .children(members.map((m) => this.row(m.pr, t, login, !matches(m.pr, this.query)))));
+        .children(members.map((m) => this.row(m.pr, t, login, !this.visible(m.pr)))));
   }
 
   section(key, title, all, t, login) {
-    const filtering = Boolean(this.query.trim());
-    const groups = filtering ? all.filter((g) => g.some((m) => matches(m.pr, this.query))) : all;
-    const count = groups.reduce((n, g) => n + g.filter((m) => matches(m.pr, this.query)).length, 0);
+    const filtering = Boolean(this.query.trim()) || this.org !== "all";
+    const groups = all.filter((g) => g.some((m) => this.visible(m.pr)));
+    const count = groups.reduce((n, g) => n + g.filter((m) => this.visible(m.pr)).length, 0);
     if ((key === "tracked" || filtering) && !count) return null;
-    // While filtering, Merged opens so its matches show; the saved fold is untouched.
-    const folds = key === "merged" && !filtering, open = !folds || this.mergedOpen;
+    // Typing in the filter box opens every section so its matches show; the saved folds stay.
+    const open = Boolean(this.query.trim()) || !this.folded[key];
+    // With every org shown and more than one in this section, PRs sit under org headers.
+    const byOrg = new Map();
+    for (const g of groups) {
+      const owner = g[0].pr.owner;
+      if (!byOrg.has(owner)) byOrg.set(owner, []);
+      byOrg.get(owner).push(g);
+    }
+    const split = this.org === "all" && byOrg.size > 1;
+    const order = this.orgs().map(([o]) => o).filter((o) => byOrg.has(o));
     return v_flex().w_full()
-      .child(h_flex().id(`sec-${key}`).h(26).mt(4).px(8).gap(6).items_center().text_size(11).font_semibold().text_color(t.muted)
-        .when(folds, (el) => el.cursor_pointer().rounded(6).hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
-          this.mergedOpen = !this.mergedOpen;
-          localStorage.setItem("mergedOpen", String(this.mergedOpen));
+      .child(h_flex().id(`sec-${key}`).h(32).mt(6).px(6).gap(6).items_center().rounded(6).cursor_pointer()
+        .text_size(13).font_semibold().text_color(t.foreground).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          this.folded = { ...this.folded, [key]: !this.folded[key] };
+          localStorage.setItem("folded", JSON.stringify(this.folded));
           cx.notify();
-        }).child(svg(icon(open ? "chevron-down" : "chevron-right")).size(12)))
+        })
+        .child(svg(icon(open ? "chevron-down" : "chevron-right")).size(14).text_color(t.muted))
         .child(title)
-        .child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child(String(count))))
+        .child(div().px(6).rounded(4).bg(t.raised).text_size(11).font_normal().text_color(t.dim).child(String(count))))
       .when(open && !count, (el) => el.child(div().px(10).py(4).text_size(12).text_color(t.dim).child("None")))
-      .when(open, (el) => el.children(groups.map((g) => this.group(g, t, login))));
+      .when(open && !split, (el) => el.children(groups.map((g) => this.group(g, t, login))))
+      .when(open && split, (el) => el.children(order.map((owner) => v_flex().w_full()
+        .child(h_flex().h(22).mt(2).px(10).gap(6).items_center().text_size(11).text_color(t.muted)
+          .child(owner === login ? `${owner} (you)` : owner)
+          .child(div().text_color(t.dim).child(String(byOrg.get(owner).reduce((n, g) => n + g.filter((m) => this.visible(m.pr)).length, 0)))))
+        .children(byOrg.get(owner).map((g) => this.group(g, t, login))))));
   }
 
   render(cx) {
@@ -286,8 +329,14 @@ export default class Prs extends View {
             .tooltip(this.error).child(`Refresh failed: ${this.error}`)] : []),
           ...SECTIONS.map(([key, title]) => this.section(key, title, groups[key], t, d.login)).filter(Boolean),
         ];
-    if (d && this.query.trim() && !SECTIONS.some(([key]) => groups[key].some((g) => g.some((m) => matches(m.pr, this.query)))))
-      body.push(div().px(10).py(8).text_size(12).text_color(t.dim).child(`No PRs match "${this.query.trim()}"`));
+    if (d && (this.query.trim() || this.org !== "all") && !SECTIONS.some(([key]) => groups[key].some((g) => g.some((m) => this.visible(m.pr)))))
+      body.push(div().px(10).py(8).text_size(12).text_color(t.dim)
+        .child(this.query.trim() ? `No PRs match "${this.query.trim()}"` : `No PRs in ${this.org}`));
+    const orgs = d ? this.orgs() : [];
+    const chip = (id, label, n, on, pick) => h_flex().id(`org-${id}`).flex_none().h(22).px(8).gap(5).items_center().rounded(11)
+      .border_1().border_color(on ? t.accent : t.border).text_size(11).text_color(on ? t.foreground : t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover)).on_click(pick)
+      .child(label).when(n !== null, (el) => el.child(div().text_color(t.dim).child(String(n))));
     return v_flex().id("prs").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
@@ -308,6 +357,11 @@ export default class Prs extends View {
           .rounded(6).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Clear filter")
           .on_click((_e, cx) => { this.search.set_value(""); this.query = ""; cx.notify(); })
           .child("×"))))
+      .when(orgs.length > 1 || this.org !== "all", (el) => el.child(h_flex().id("prs-orgs").flex_none().px(10).py(6).gap(5).flex_wrap()
+        .border_b(1).border_color(t.border)
+        .child(chip("all", "All orgs", null, this.org === "all", (_e, cx) => this.setOrg("all", cx)))
+        .children(orgs.map(([o, n]) => chip(o, o === d.login ? `${o} (you)` : o, n, this.org.toLowerCase() === o.toLowerCase(),
+          (_e, cx) => this.setOrg(this.org.toLowerCase() === o.toLowerCase() ? "all" : o, cx))))))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("prs-list").absolute().inset_0().overflow_y_scroll().p(6).pb(10).children(body))
         .child(Scrollbar.vertical("prs-list").absolute().inset_0()))
