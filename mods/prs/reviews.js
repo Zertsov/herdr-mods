@@ -1,18 +1,25 @@
-// AI reviews: a detached worktree per PR under ~/git/mono/workspaces/reviews,
-// a Claude tab in the "Reviews" space, and records in shared "prs.reviews":
+// AI reviews: a detached worktree per PR under the configured `worktrees` folder,
+// a Claude tab in the configured space, and records in shared "prs.reviews":
 //   { [pr url]: { tab, space, head, at, dir, repo } }
 // `repo` is the local clone the worktree belongs to (null when there is no clone
-// and the review ran in the mono root). Cleanup only ever deletes under REVIEWS.
+// and the review ran in `root`). Cleanup only ever deletes under `worktrees`.
+//
+// Where things live comes from mods/prs/config.json (git-ignored; see
+// config.example.json), read on every use so edits apply at once:
+//   space      the space review tabs open in (made if missing)
+//   root       where a review starts when the PR's repo has no local clone
+//   worktrees  the folder review worktrees go in, one per PR
+//   clones     { "<github owner>": "<folder of clones named like the repo>" }
+// Paths may start with "~/". Without the file: space "Reviews", root home,
+// worktrees ~/.cache/herdr-prs/reviews, no clones (reviews start in root).
 
-import { exec, home, shared, setShared, spaces } from "herdr";
+import { exec, home, appHome, readTextFile, shared, setShared, spaces } from "herdr";
 import { notFound, trusted } from "./github.js";
 
 export const KEY = "prs.reviews";
-export const MONO = `${home()}/git/mono`;
-export const REVIEWS = `${MONO}/workspaces/reviews`;
-const SPACE = "Reviews";
-// Trusted PRs (github.js trusted()) skip permission prompts like Mitch's own
-// Reviews tabs. Any other PR gets Claude that asks before commands and writes and
+const CONFIG = `${appHome()}/mods/prs/config.json`;
+// Trusted PRs (github.js trusted()) skip permission prompts like the person's
+// own agents. Any other PR gets Claude that asks before commands and writes and
 // ignores the checkout's own config: no project/local settings (their hooks and
 // allow rules run code), no .mcp.json servers.
 const AGENT = ["claude", "--dangerously-skip-permissions"];
@@ -25,6 +32,26 @@ export const records = () => {
 };
 const save = (next) => setShared(KEY, next);
 
+const expand = (p) => (p === "~" ? home() : p.startsWith("~/") ? `${home()}${p.slice(1)}` : p).replace(/\/+$/, "");
+
+// The config, defaults filled in. A broken file is an error, not silent defaults:
+// cleanup must never guess which folder it may delete in.
+export async function config() {
+  const text = await readTextFile(CONFIG);
+  let c = {};
+  if (text !== null) {
+    try { c = JSON.parse(text); } catch (e) { throw new Error(`mods/prs/config.json: ${e?.message ?? e}`); }
+    if (!c || typeof c !== "object" || Array.isArray(c)) throw new Error("mods/prs/config.json must be an object");
+  }
+  const worktrees = expand(String(c.worktrees ?? "~/.cache/herdr-prs/reviews"));
+  // A worktree folder of "/" or home would let cleanup delete any top-level folder there.
+  if (!worktrees.startsWith("/") || worktrees === home() || worktrees.split("/").filter(Boolean).length < 2)
+    throw new Error(`mods/prs/config.json: worktrees must be an absolute folder two or more levels deep and not home, not ${worktrees}`);
+  const clones = {};
+  for (const [owner, dir] of Object.entries(c.clones ?? {})) clones[owner.toLowerCase()] = expand(String(dir));
+  return { space: String(c.space ?? "Reviews"), root: expand(String(c.root ?? "~")), worktrees, clones };
+}
+
 async function git(args, timeout = 60000) {
   const r = await exec("git", args, { timeout });
   if (r.code !== 0) throw new Error((r.stderr || r.stdout || `git ${args[2]} failed`).trim().split("\n").pop());
@@ -33,27 +60,28 @@ async function git(args, timeout = 60000) {
 
 const exists = async (path) => (await exec("test", ["-e", path])).code === 0;
 
-// The only folders cleanup may delete: one level under REVIEWS, nothing else.
-export function assertReviewDir(dir) {
-  const ok = typeof dir === "string" && dir.startsWith(`${REVIEWS}/`)
-    && !dir.slice(REVIEWS.length + 1).includes("/") && !dir.split("/").includes("..") && dir.length > REVIEWS.length + 1;
-  if (!ok) throw new Error(`refusing to touch ${dir}: not under ${REVIEWS}`);
+// The only folders cleanup may delete: one level under `worktrees`, nothing else.
+export function assertReviewDir(dir, worktrees) {
+  const ok = typeof dir === "string" && dir.startsWith(`${worktrees}/`)
+    && !dir.slice(worktrees.length + 1).includes("/") && !dir.split("/").includes("..") && dir.length > worktrees.length + 1;
+  if (!ok) throw new Error(`refusing to touch ${dir}: not under ${worktrees}`);
   return dir;
 }
 
-// GitHub clerk/<name> -> ~/git/mono/repos/<name> when that clone exists.
-export async function localRepo(pr) {
-  if (pr.owner !== "clerk") return null;
-  const dir = `${MONO}/repos/${pr.repoName}`;
+// GitHub <owner>/<name> -> <clones[owner]>/<name> when that clone exists.
+async function localRepo(pr, cfg) {
+  const base = cfg.clones[pr.owner.toLowerCase()];
+  if (!base) return null;
+  const dir = `${base}/${pr.repoName}`;
   return (await exists(`${dir}/.git`)) ? dir : null;
 }
 
 // A detached worktree at the PR's head (made, or moved there on a re-review).
-// Returns { dir, repo, head }. Without a local clone: the mono root, no worktree.
-export async function prepare(pr, step) {
-  const repo = await localRepo(pr);
-  if (!repo) return { dir: MONO, repo: null, head: pr.sha, made: false };
-  const dir = assertReviewDir(`${REVIEWS}/${pr.repoName}-${pr.number}`);
+// Returns { dir, repo, head }. Without a local clone: `root`, no worktree.
+async function prepare(pr, step, cfg) {
+  const repo = await localRepo(pr, cfg);
+  if (!repo) return { dir: cfg.root, repo: null, head: pr.sha, made: false };
+  const dir = assertReviewDir(`${cfg.worktrees}/${pr.repoName}-${pr.number}`, cfg.worktrees);
   step("Fetching…");
   await git(["-C", repo, "fetch", "--quiet", "origin", `pull/${pr.number}/head`], FETCH_TIMEOUT);
   // GitHub's head can move between the list and the fetch: review what was fetched.
@@ -65,7 +93,7 @@ export async function prepare(pr, step) {
     await git(["-C", dir, "checkout", "--quiet", "--detach", head]);
   } else {
     step("Adding worktree…");
-    await exec("mkdir", ["-p", REVIEWS]);
+    await exec("mkdir", ["-p", cfg.worktrees]);
     await git(["-C", repo, "worktree", "add", "--quiet", "--detach", dir, head]);
   }
   return { dir, repo, head, made };
@@ -85,28 +113,29 @@ async function herdr(command, args) {
   throw new Error("herdr-app is not on PATH");
 }
 
-// Opens the review tab in the Reviews space (made if missing), in the background.
+// Opens the review tab in the configured space (made if missing), in the background.
 // `agent` overrides argv/task (a cheap model and harmless task for testing).
-export async function launch(pr, dir, agent = null) {
+async function launch(pr, dir, cfg, agent = null) {
   const name = `#${pr.number} ${pr.repoName}`;
   const argv = agent?.argv ?? (trusted(pr) ? AGENT : AGENT_UNTRUSTED), task = agent?.task ?? `/code-review ${pr.url}`;
-  const space = spaces().find((s) => s.name === SPACE && !s.machine);
+  const space = spaces().find((s) => s.name === cfg.space && !s.machine);
   const made = space
     ? await herdr("tab.new", { space: space.id, name, folder: dir, argv, task, focus: false })
-    : await herdr("space.new", { name: SPACE, tab: name, folder: dir, argv, task, focus: false });
+    : await herdr("space.new", { name: cfg.space, tab: name, folder: dir, argv, task, focus: false });
   if (!made.tab) throw new Error("the new tab's id did not come back");
   return { tab: made.tab, space: made.space ?? space?.id ?? null };
 }
 
 export async function start(pr, step, agent) {
-  const { dir, repo, head, made } = await prepare(pr, step);
+  const cfg = await config();
+  const { dir, repo, head, made } = await prepare(pr, step, cfg);
   step("Opening tab…");
   let opened;
   try {
-    opened = await launch(pr, dir, agent);
+    opened = await launch(pr, dir, cfg, agent);
   } catch (e) {
     // No record means cleanup would never find it: remove a worktree made just now.
-    if (made) await removeWorktree({ repo, dir }).catch(() => {});
+    if (made) await removeWorktree({ repo, dir }, cfg).catch(() => {});
     throw e;
   }
   const { tab, space } = opened;
@@ -122,9 +151,9 @@ export function tabOf(rec) {
   return null;
 }
 
-async function removeWorktree(rec) {
-  if (!rec.repo) return; // reviewed in the mono root: nothing of ours to delete
-  const dir = assertReviewDir(rec.dir);
+async function removeWorktree(rec, cfg) {
+  if (!rec.repo) return; // reviewed in `root`: nothing of ours to delete
+  const dir = assertReviewDir(rec.dir, cfg.worktrees);
   if (await exists(dir)) await git(["-C", rec.repo, "worktree", "remove", "--force", dir]);
   await git(["-C", rec.repo, "worktree", "prune"]);
 }
@@ -135,6 +164,8 @@ async function removeWorktree(rec) {
 // `gh pr view` before its worktree is deleted. Returns { removed, errors }.
 export async function cleanup(known, prState, { closedTabs }) {
   const removed = [], errors = [];
+  let cfg;
+  try { cfg = await config(); } catch (e) { return { removed, errors: [e?.message ?? String(e)] }; }
   for (const [url, rec] of Object.entries(records())) {
     try {
       const state = known.get(url) === "OPEN" ? "OPEN" : await prState(url);
@@ -142,7 +173,7 @@ export async function cleanup(known, prState, { closedTabs }) {
       if (!done && !(closedTabs && !tabOf(rec))) continue;
       // A review started meanwhile replaced the record: leave the new one alone.
       if (records()[url]?.at !== rec.at) continue;
-      await removeWorktree(rec);
+      await removeWorktree(rec, cfg);
       const next = { ...records() };
       delete next[url];
       save(next);

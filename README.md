@@ -15,6 +15,7 @@ watcher sees a change to the link, not to the file behind it.)
 | `mods/space-tree` | Spaces as folders with their tabs inside. Tab rows show the agent, status, pane count, and a git line (worktree, branch, PR state). **Inbox**: tabs that turn blocked or done go in, stay when viewed, leave on ✓, `ctrl-b d`, or when they work again. **Pinned** tabs sit on top. |
 | `mods/limits` | Weekly plan limits as bars: Claude (all models and each model-scoped limit, orange) and Codex (white). Click to refresh, hover for the reset time. |
 | `mods/picker-mine` | The shipped picker (`cmd-p`), with tabs that need you (blocked, then done) first. |
+| `mods/prs` | A **PRs** panel beside Files and Changes (button in `mods/tabs-mine`, a clone of the shipped `tabs`): your open PRs, PRs waiting for your review, and yours merged in the last 7 days, with stacks grouped and a status chip per PR. Refreshes every 2 minutes. **Start AI review** checks the PR out in a detached worktree and opens a Claude `/code-review` tab in a reviews space; **Clean up** removes the worktrees. |
 | `keys.json` | Herdr's defaults plus tmux-style `ctrl-b` sequences from the herdr TUI (`ctrl-b c`, `v`, `-`, `h/j/k/l`, `shift-t`, …) and `ctrl-b d` to resolve the shown tab. |
 
 ## Install
@@ -33,6 +34,11 @@ Later runs `git pull --ff-only`. Work on it in place: `cd ~/.config/herdr-app &&
 - **Git line:** `git`, and `gh` logged in for PR state. For Claude Code agents, the folder
   comes from Claude Code's own session files (`~/.claude/sessions/<pid>.json` and the
   transcript's latest `cwd`), because the agent's terminal stays where it started.
+- **PRs:** `gh` logged in, and `claude` for AI reviews. Copy `mods/prs/config.example.json` to
+  `mods/prs/config.json` (git-ignored) to set the review space, the folder reviews start in
+  without a local clone, the worktree folder, and where clones live per GitHub owner. Same-repo
+  PRs by org members run `claude --dangerously-skip-permissions`; fork PRs and other authors run
+  with permission prompts and without the checkout's settings, hooks and MCP servers.
 - **Limits:** a Claude Code login (macOS keychain, `Claude Code-credentials`) and a Codex login
   (`~/.codex/auth.json`). Tokens are read at each refresh, sent only to their own API, never
   stored and never refreshed here. The usage endpoints (`api.anthropic.com/api/oauth/usage`,

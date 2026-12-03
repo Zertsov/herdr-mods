@@ -19,6 +19,7 @@
 !/mods/limits/
 !/mods/picker-mine/
 !/mods/prs/
+/mods/prs/config.json
 !/mods/tabs-mine/
 # Written by the app into every mod folder.
 /mods/*/gpui-kit.d.ts
