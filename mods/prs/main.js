@@ -8,7 +8,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
 import { exec, run, theme, checking } from "herdr";
 import { fetchLists, fetchByUrl, prState, newCommits, stacks, chipKind, trusted, matches } from "./github.js";
-import { records, start, cleanup, tabOf } from "./reviews.js";
+import { records, start, cleanup, tabOf, fillAuthors } from "./reviews.js";
 
 const EVERY = 2 * 60000;
 const icon = (name) => `mods/prs/${name}.svg`;
@@ -99,6 +99,7 @@ export default class Prs extends View {
         cx.notify();
       }
       if (!ok) return;
+      fillAuthors(new Map(this.all().map((p) => [p.url, p.author])));
       await this.checkMoved();
       // Merged and closed PRs only (their review tabs close too); closed tabs wait for the Clean up button.
       const r = await this.tidy(false);

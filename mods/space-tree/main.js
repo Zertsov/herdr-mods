@@ -8,6 +8,10 @@
 // "space-tree.snooze" in keys.json for the shown tab). A snoozed tab leaves the
 // tree and Pinned and waits in a folding section at the bottom, above the weekly
 // limits. Only you wake it (the x, or the key again); closing the tab drops it.
+//
+// By author: a space's layers button groups its tabs under the GitHub login of the
+// PR each one reviews (from the prs mod's "prs.reviews" records), in folding groups;
+// tabs that review no PR go under "Other". Meant for the Reviews space.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
@@ -19,6 +23,9 @@ const PALETTE = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 const PINS = "space-tree.pins"; // shared: tab ids, in pin order
 const SNOOZED = "space-tree.snoozed"; // shared: [{ id: tab id, at: ms it was snoozed }]
+const BY_AUTHOR = "space-tree.byAuthor"; // shared: ids of spaces shown grouped by author
+const REVIEWS = "prs.reviews"; // shared, written by the prs mod: { [pr url]: { tab, author, … } }
+const OTHER = "Other";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -267,6 +274,44 @@ export default class SpaceTree extends View {
     setShared(PINS, pins.includes(id) ? pins.filter((x) => x !== id) : [...pins, id]);
   }
 
+  byAuthor() {
+    const v = shared(BY_AUTHOR);
+    return Array.isArray(v) ? v : [];
+  }
+
+  toggleByAuthor(id) {
+    const on = this.byAuthor();
+    setShared(BY_AUTHOR, on.includes(id) ? on.filter((x) => x !== id) : [...on, id]);
+  }
+
+  // A grouped space's tabs as [{ key, name, tabs }]: authors A-Z, then "Other";
+  // null for a space not grouped. Tabs keep their order inside a group.
+  groups(w, tabs) {
+    if (!this.byAuthor().includes(w.id)) return null;
+    const recs = shared(REVIEWS);
+    const authorOf = new Map(Object.values(recs && typeof recs === "object" ? recs : {})
+      .filter((r) => r?.tab && r.author).map((r) => [r.tab, String(r.author)]));
+    const by = new Map();
+    for (const tab of tabs) {
+      const name = authorOf.get(tab.id) ?? OTHER;
+      by.set(name, [...(by.get(name) ?? []), tab]);
+    }
+    const names = [...by.keys()].filter((n) => n !== OTHER).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    if (by.has(OTHER)) names.push(OTHER);
+    return names.map((name) => ({ key: `${w.id}:author:${name}`, name, tabs: by.get(name) }));
+  }
+
+  groupRow(t, g, open) {
+    const loud = ["blocked", "done", "working"].find((st) => g.tabs.some((tab) => tab.status === st));
+    return h_flex().id(`grp-${g.key}`).h(24).pl(22).pr(6).gap(6).flex_none().items_center().rounded(6).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => this.fold(g.key, cx))
+      .child(div().flex_none().text_color(t.dim).child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(10)))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(g.name === OTHER ? t.dim : t.muted).child(g.name))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child(String(g.tabs.length)))
+      .when(!open && Boolean(loud), (el) => el.child(this.status(t, loud, true)));
+  }
+
   fold(id, cx) {
     this.folded.has(id) ? this.folded.delete(id) : this.folded.add(id);
     localStorage.setItem("folded", JSON.stringify([...this.folded]));
@@ -290,6 +335,7 @@ export default class SpaceTree extends View {
 
   spaceRow(t, w, fill, open, hidden) {
     const id = `sp-${w.id}`;
+    const grouped = this.byAuthor().includes(w.id);
     return h_flex()
       .id(id)
       .h(30)
@@ -313,6 +359,12 @@ export default class SpaceTree extends View {
         .when(Boolean(w.machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(w.machine))))
       .when(!open && hidden > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(String(hidden))))
       .when(!open && (w.status === "blocked" || w.status === "done" || w.status === "working"), (el) => el.child(this.status(t, w.status, true)))
+      .when(grouped || this.hovered === id, (el) => el.child(div().id(`by-author-${w.id}`).flex_none().p(3).rounded(4).cursor_pointer()
+        .text_color(grouped ? t.accent : t.dim)
+        .hover((s) => s.bg(t.hover).text_color(grouped ? t.accent : t.foreground))
+        .tooltip(grouped ? "Stop grouping by author" : "Group tabs by PR author")
+        .on_click((_e, cx) => { cx.stop_propagation(); this.toggleByAuthor(w.id); cx.notify(); })
+        .child(svg("mods/workspace-chrome/layers.svg").size(12))))
       .when(this.hovered === id, (el) => el.child(div().id(`add-${w.id}`).flex_none().p(3).rounded(4).text_color(t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("New tab here")
@@ -322,7 +374,7 @@ export default class SpaceTree extends View {
 
   // section: "snoozed" | "pinned" | null (under its space). Outside its space a row
   // names the space too. A snoozed row times from when it was snoozed.
-  tabRow(t, w, tab, lead, { section = null, pinned, fill, now, entry = null }) {
+  tabRow(t, w, tab, lead, { section = null, pinned, fill, now, entry = null, nested = false }) {
     const full = section !== null;
     const id = `tab-${section ?? "sp"}-${tab.id}`;
     const on = w.active && tab.active;
@@ -343,7 +395,7 @@ export default class SpaceTree extends View {
     return h_flex()
       .id(id)
       .h(info ? 42 : 28)
-      .pl(full ? 8 : 26)
+      .pl(full ? 8 : nested ? 38 : 26)
       .pr(6)
       .gap(8)
       .flex_none()
@@ -406,9 +458,17 @@ export default class SpaceTree extends View {
     // agent.next / agent.prev walk the list in the order it shows.
     const byTab = new Map();
     for (const a of agents()) byTab.set(a.tab, [...(byTab.get(a.tab) ?? []), a.address]);
+    // A grouped space's tabs, in the order its groups show them.
+    const shown = (w) => {
+      const mine = w.tabs.filter((tab) => !away(tab));
+      return { mine, groups: this.groups(w, mine) };
+    };
     const order = [
       ...pinned.map((p) => p.tab.id),
-      ...sp.flatMap((w) => w.tabs.filter((tab) => !away(tab)).map((tab) => tab.id)),
+      ...sp.flatMap((w) => {
+        const { mine, groups } = shown(w);
+        return (groups ? groups.flatMap((g) => g.tabs) : mine).map((tab) => tab.id);
+      }),
       ...snoozed.map((r) => r.tab.id),
     ];
     setAgentOrder(order.flatMap((id) => byTab.get(id) ?? []));
@@ -427,9 +487,18 @@ export default class SpaceTree extends View {
       }
       for (const w of sp) {
         const open = !this.folded.has(w.id);
-        const mine = w.tabs.filter((tab) => !away(tab));
+        const { mine, groups } = shown(w);
         rows.push(this.spaceRow(t, w, fillOf(w), open, mine.length));
-        if (open) for (const tab of mine) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { pinned: false, fill: fillOf(w), now }));
+        if (!open) continue;
+        if (!groups) {
+          for (const tab of mine) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { pinned: false, fill: fillOf(w), now }));
+          continue;
+        }
+        for (const g of groups) {
+          const gOpen = !this.folded.has(g.key);
+          rows.push(this.groupRow(t, g, gOpen));
+          if (gOpen) for (const tab of g.tabs) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { pinned: false, fill: fillOf(w), now, nested: true }));
+        }
       }
     }
 

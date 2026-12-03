@@ -1,6 +1,7 @@
 // AI reviews: a detached worktree per PR under the configured `worktrees` folder,
 // a Claude tab in the configured space, and records in shared "prs.reviews":
-//   { [pr url]: { tab, terminal, trusted, space, head, at, dir, repo } }
+//   { [pr url]: { tab, terminal, trusted, author, space, head, at, dir, repo } }
+// `author` (the PR's GitHub login) lets space-tree group review tabs by author.
 // `repo` is the local clone the worktree belongs to (null when there is no clone
 // and the review ran in `root`). Cleanup only ever deletes under `worktrees`.
 //
@@ -161,7 +162,7 @@ export async function start(pr, step, agent) {
     step("Sending to agent…");
     const r = await tool("hc", ["send", pane.terminal, agent?.task ?? `/code-review ${pr.url}`]);
     if (r.code !== 0) throw new Error((r.stderr || r.stdout || "hc send failed").trim());
-    save({ ...records(), [pr.url]: { ...rec, head, at: Date.now() } });
+    save({ ...records(), [pr.url]: { ...rec, author: pr.author, head, at: Date.now() } });
     return;
   }
   step("Opening tab…");
@@ -174,9 +175,16 @@ export async function start(pr, step, agent) {
     throw e;
   }
   const { tab, terminal, space } = opened;
-  save({ ...records(), [pr.url]: { tab, terminal, trusted: agent?.argv ? null : trusted(pr), space, head, at: Date.now(), dir, repo } });
+  save({ ...records(), [pr.url]: { tab, terminal, trusted: agent?.argv ? null : trusted(pr), author: pr.author, space, head, at: Date.now(), dir, repo } });
   // A reused agent whose worktree moved (config changed): the new tab replaces it.
   if (rec && rec.tab !== tab) closeTab(rec);
+}
+
+// Adds the author to records made before records saved it. `authors`: url -> login.
+export function fillAuthors(authors) {
+  const all = records();
+  const missing = Object.keys(all).filter((u) => !all[u].author && authors.get(u));
+  if (missing.length) save({ ...all, ...Object.fromEntries(missing.map((u) => [u, { ...all[u], author: authors.get(u) }])) });
 }
 
 // The live tab of a record, with its space, or null when it was closed.
