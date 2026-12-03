@@ -1,6 +1,6 @@
 // AI reviews: a detached worktree per PR under the configured `worktrees` folder,
 // a Claude tab in the configured space, and records in shared "prs.reviews":
-//   { [pr url]: { tab, space, head, at, dir, repo } }
+//   { [pr url]: { tab, terminal, trusted, space, head, at, dir, repo } }
 // `repo` is the local clone the worktree belongs to (null when there is no clone
 // and the review ran in `root`). Cleanup only ever deletes under `worktrees`.
 //
@@ -107,10 +107,12 @@ async function tool(name, args) {
   throw new Error(`${name} is not on PATH`);
 }
 
-// The Claude still running in a review's tab, or null (tab closed, or Claude exited
-// and only its shell is left).
+// The Claude this module started for a review, still running in its terminal, or
+// null (tab closed, Claude exited and only its shell is left, or an older record
+// that did not save its terminal).
 export function agentPane(rec) {
-  return panes().find((p) => p.tab === rec.tab && p.terminal && (p.app === "claude-code" || p.program?.key === "claude")) ?? null;
+  if (!rec.terminal) return null;
+  return panes().find((p) => p.tab === rec.tab && p.terminal === rec.terminal && (p.app === "claude-code" || p.program?.key === "claude")) ?? null;
 }
 
 // herdr-app do prints what it made ({ space, tab, terminal }); run() returns null.
@@ -133,14 +135,17 @@ async function launch(pr, dir, cfg, agent = null) {
     ? await herdr("tab.new", { space: space.id, name, folder: dir, argv, task, focus: false })
     : await herdr("space.new", { name: cfg.space, tab: name, folder: dir, argv, task, focus: false });
   if (!made.tab) throw new Error("the new tab's id did not come back");
-  return { tab: made.tab, space: made.space ?? space?.id ?? null };
+  return { tab: made.tab, terminal: made.terminal ?? null, space: made.space ?? space?.id ?? null };
 }
 
 // A re-review whose Claude still runs in its tab goes to that Claude, so it keeps
 // what it learned; otherwise a new tab opens.
 export async function start(pr, step, agent) {
   const cfg = await config();
-  const rec = records()[pr.url], pane = rec ? agentPane(rec) : null;
+  const rec = records()[pr.url];
+  // Reuse only the Claude started with the permissions this PR gets now: a PR that
+  // lost trust since (author left the org) must not reach a Claude that skips prompts.
+  const pane = rec && !agent?.argv && rec.trusted === trusted(pr) ? agentPane(rec) : null;
   // Moving the worktree under a busy agent, or typing into its prompt, breaks its review.
   if (pane?.status === "working" || pane?.status === "blocked") throw new Error("the review in its tab is not finished");
   const { dir, repo, head, made } = await prepare(pr, step, cfg);
@@ -160,8 +165,8 @@ export async function start(pr, step, agent) {
     if (made) await removeWorktree({ repo, dir }, cfg).catch(() => {});
     throw e;
   }
-  const { tab, space } = opened;
-  save({ ...records(), [pr.url]: { tab, space, head, at: Date.now(), dir, repo } });
+  const { tab, terminal, space } = opened;
+  save({ ...records(), [pr.url]: { tab, terminal, trusted: agent?.argv ? null : trusted(pr), space, head, at: Date.now(), dir, repo } });
   // Claude exited in the old tab and only its shell is left: the new tab replaces it.
   if (rec && rec.tab !== tab) closeTab(rec);
 }
