@@ -12,9 +12,11 @@ export const MONO = `${home()}/git/mono`;
 export const REVIEWS = `${MONO}/workspaces/reviews`;
 const SPACE = "Reviews";
 // Trusted PRs (github.js trusted()) skip permission prompts like Mitch's own
-// Reviews tabs; any other PR gets plain Claude, which asks before commands and writes.
+// Reviews tabs. Any other PR gets Claude that asks before commands and writes and
+// ignores the checkout's own config: no project/local settings (their hooks and
+// allow rules run code), no .mcp.json servers.
 const AGENT = ["claude", "--dangerously-skip-permissions"];
-const AGENT_UNTRUSTED = ["claude"];
+const AGENT_UNTRUSTED = ["claude", "--permission-mode", "default", "--setting-sources", "user", "--strict-mcp-config"];
 const FETCH_TIMEOUT = 300000;
 
 export const records = () => {
