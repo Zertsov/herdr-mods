@@ -19,6 +19,8 @@ const SECTIONS = [
   ["tracked", "Reviewed · no longer requested"],
   ["merged", "Merged · last 7 days"],
 ];
+// Sections of other people's PRs, shown under author headers.
+const BY_AUTHOR = new Set(["review", "tracked"]);
 
 function stateLook(pr) {
   if (pr.state === "MERGED") return { icon: "pr-merged", color: GITHUB.merged };
@@ -313,12 +315,44 @@ export default class Prs extends View {
         .child(title)
         .child(div().px(6).rounded(4).bg(t.raised).text_size(11).font_normal().text_color(t.dim).child(String(count))))
       .when(open && !count, (el) => el.child(div().px(10).py(4).text_size(12).text_color(t.dim).child("None")))
-      .when(open && !split, (el) => el.children(groups.map((g) => this.group(g, t, login))))
+      .when(open && !split, (el) => el.children(this.list(key, "all", groups, t, login)))
       .when(open && split, (el) => el.children(order.map((owner) => v_flex().w_full()
         .child(h_flex().h(22).mt(2).px(10).gap(6).items_center().text_size(11).text_color(t.muted)
           .child(owner === login ? `${owner} (you)` : owner)
           .child(div().text_color(t.dim).child(String(byOrg.get(owner).reduce((n, g) => n + g.filter((m) => this.visible(m.pr)).length, 0)))))
-        .children(byOrg.get(owner).map((g) => this.group(g, t, login))))));
+        .children(this.list(key, owner, byOrg.get(owner), t, login)))));
+  }
+
+  // A section's stacks for one org (or the whole section). In sections of other
+  // people's PRs they sit under folding author headers, A-Z; a stack goes under the
+  // author of its first PR the filter shows.
+  list(key, scope, groups, t, login) {
+    if (!BY_AUTHOR.has(key)) return groups.map((g) => this.group(g, t, login));
+    const byAuthor = new Map();
+    for (const g of groups) {
+      const author = (g.find((m) => this.visible(m.pr)) ?? g[0]).pr.author;
+      if (!byAuthor.has(author)) byAuthor.set(author, []);
+      byAuthor.get(author).push(g);
+    }
+    const names = [...byAuthor.keys()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    return names.map((author) => {
+      const fold = `author:${key}:${scope}:${author}`;
+      const open = Boolean(this.query.trim()) || !this.folded[fold];
+      const shown = byAuthor.get(author);
+      const n = shown.reduce((c, g) => c + g.filter((m) => this.visible(m.pr)).length, 0);
+      return v_flex().w_full()
+        .child(h_flex().id(`au-${fold}`).h(24).mt(1).pl(12).pr(6).gap(5).items_center().rounded(6).cursor_pointer()
+          .text_size(12).font_medium().text_color(t.foreground).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            this.folded = { ...this.folded, [fold]: !this.folded[fold] };
+            localStorage.setItem("folded", JSON.stringify(this.folded));
+            cx.notify();
+          })
+          .child(svg(icon(open ? "chevron-down" : "chevron-right")).size(11).text_color(t.dim))
+          .child(author === login ? `${author} (you)` : author)
+          .child(div().text_size(11).font_normal().text_color(t.dim).child(String(n))))
+        .when(open, (el) => el.child(v_flex().w_full().pl(10).children(shown.map((g) => this.group(g, t, login)))));
+    });
   }
 
   render(cx) {
