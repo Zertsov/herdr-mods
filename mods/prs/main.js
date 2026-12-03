@@ -1,0 +1,302 @@
+// PRs panel: my open PRs, PRs waiting for my review, and mine merged in the last
+// 7 days, with stacks grouped and one status chip per PR. A row opens the PR on
+// GitHub. "Start AI review" checks the PR out in a detached worktree and opens a
+// Claude /code-review tab in the Reviews space (reviews.js); the row then follows
+// that tab. Refreshes on mount, on the refresh button, and every 2 minutes.
+
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, Scrollbar } from "gpui-base";
+import { exec, run, theme, checking } from "herdr";
+import { fetchLists, fetchByUrl, prState, newCommits, stacks, chipKind } from "./github.js";
+import { records, start, cleanup, tabOf } from "./reviews.js";
+
+const EVERY = 2 * 60000;
+const icon = (name) => `mods/prs/${name}.svg`;
+const GITHUB = { open: "#3fb950", draft: "#8b949e", merged: "#a371f7", closed: "#f85149" };
+const SECTIONS = [
+  ["mine", "Mine"],
+  ["review", "Review requested"],
+  ["tracked", "Reviewed · no longer requested"],
+  ["merged", "Merged · last 7 days"],
+];
+
+function stateLook(pr) {
+  if (pr.state === "MERGED") return { icon: "pr-merged", color: GITHUB.merged };
+  if (pr.state === "CLOSED") return { icon: "pr-closed", color: GITHUB.closed };
+  if (pr.draft) return { icon: "pr-draft", color: GITHUB.draft };
+  return { icon: "pr-open", color: GITHUB.open };
+}
+
+function chipLook(kind, t) {
+  switch (kind) {
+    case "merged": return { label: "merged", color: GITHUB.merged };
+    case "closed": return { label: "closed", color: GITHUB.closed };
+    case "draft": return { label: "draft", color: t.dim };
+    case "conflicts": return { label: "conflicts", color: GITHUB.closed };
+    case "ci_failed": return { label: "CI failed", color: GITHUB.closed };
+    case "changes_requested": return { label: "changes requested", color: t.blocked };
+    case "ci_pending": return { label: "CI pending", color: t.working };
+    case "mergeable": return { label: "mergeable", color: GITHUB.open };
+    case "approved": return { label: "approved", color: GITHUB.open };
+    case "review_needed": return { label: "review needed", color: t.muted };
+    default: throw new Error(`Unhandled chip: ${String(kind)}`);
+  }
+}
+
+function ago(ms) {
+  const m = Math.floor((Date.now() - ms) / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h ago` : `${Math.floor(h / 24)}d ago`;
+}
+
+const message = (e) => String(e?.message ?? e);
+const stop = (_e, cx) => cx.stop_propagation();
+
+export default class Prs extends View {
+  init(_props, cx) {
+    this.data = null; // { login, mine, review, merged, tracked }
+    this.error = null;
+    this.loading = false;
+    this.at = null;
+    this.busy = {}; // url -> progress text of a review being started
+    this.failed = {}; // url -> why the last start failed
+    this.moved = {}; // url -> { key: "old..new", n: new commits | null }
+    this.note = null; // the footer's last cleanup result
+    this.mergedOpen = localStorage.getItem("mergedOpen") === "true";
+    if (checking()) return;
+    this.refresh(cx);
+    cx.timer.every(EVERY, (cx) => this.refresh(cx));
+  }
+
+  refresh(cx) {
+    if (this.loading) return;
+    this.loading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let ok = false;
+      try {
+        const lists = await fetchLists();
+        const seen = new Set([...lists.mine, ...lists.review, ...lists.merged].map((p) => p.url));
+        // Tracked reviews are extras: their failure must not hide the lists.
+        const tracked = await fetchByUrl(Object.keys(records()).filter((u) => !seen.has(u))).catch(() => []);
+        this.data = { ...lists, tracked };
+        this.error = null;
+        this.at = Date.now();
+        ok = true;
+      } catch (e) {
+        this.error = message(e);
+      } finally {
+        this.loading = false;
+        cx.notify();
+      }
+      if (!ok) return;
+      await this.checkMoved();
+      // Merged and closed PRs only; closed tabs wait for the Clean up button.
+      const r = await this.tidy(false);
+      if (r?.removed.length || r?.errors.length) this.note = this.summary(r, "Auto clean up");
+      cx.notify();
+    });
+  }
+
+  // Every fetched PR once (a PR in two lists keeps the first).
+  all() {
+    const d = this.data, out = new Map();
+    if (!d) return [];
+    for (const p of [...d.mine, ...d.review, ...d.tracked, ...d.merged]) if (!out.has(p.url)) out.set(p.url, p);
+    return [...out.values()];
+  }
+
+  // Stack groups per section. A stack goes to the section of its first open
+  // member (mine before review before tracked), else Merged.
+  grouped() {
+    const d = this.data, where = new Map();
+    for (const [key] of SECTIONS) for (const p of d[key]) if (!where.has(p.url)) where.set(p.url, key);
+    const out = Object.fromEntries(SECTIONS.map(([key]) => [key, []]));
+    for (const g of stacks(this.all())) {
+      const open = g.filter((m) => m.pr.state === "OPEN").map((m) => where.get(m.pr.url));
+      const key = g.length === 1 ? where.get(g[0].pr.url) : (["mine", "review", "tracked"].find((k) => open.includes(k)) ?? "merged");
+      out[key].push(g);
+    }
+    return out;
+  }
+
+  async checkMoved() {
+    const recs = records();
+    for (const pr of this.all()) {
+      const rec = recs[pr.url];
+      if (!rec || rec.head === pr.sha) continue;
+      const key = `${rec.head}..${pr.sha}`;
+      if (this.moved[pr.url]?.key === key) continue;
+      const n = await newCommits(pr.repo, rec.head, pr.sha);
+      // A failed compare shows "head moved" and is asked again next refresh.
+      this.moved[pr.url] = { key: n === null ? null : key, n };
+    }
+  }
+
+  async tidy(closedTabs) {
+    if (this.cleaning || Object.keys(this.busy).length) return null;
+    this.cleaning = true;
+    try {
+      return await cleanup(new Map(this.all().map((p) => [p.url, p.state])), prState, { closedTabs });
+    } finally {
+      this.cleaning = false;
+    }
+  }
+
+  summary(r, what) {
+    const n = r.removed.length;
+    const head = `${what}: removed ${n} review${n === 1 ? "" : "s"}`;
+    return r.errors.length ? `${head}, ${r.errors.length} failed: ${r.errors[0]}` : head;
+  }
+
+  cleanUp(cx) {
+    this.note = "Cleaning up…";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await this.tidy(true);
+      this.note = r ? this.summary(r, "Clean up") : "Busy: a review is starting or a clean up is running";
+      cx.notify();
+    });
+  }
+
+  review(pr, cx) {
+    if (this.busy[pr.url]) return;
+    if (this.cleaning) { this.failed[pr.url] = "A clean up is running: try again in a moment"; cx.notify(); return; }
+    this.busy[pr.url] = "Starting…";
+    delete this.failed[pr.url];
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await start(pr, (step) => { this.busy[pr.url] = step; cx.notify(); });
+        delete this.moved[pr.url];
+      } catch (e) {
+        this.failed[pr.url] = message(e);
+      } finally {
+        delete this.busy[pr.url];
+        cx.notify();
+      }
+    });
+  }
+
+  // "reviewing…" / "reviewed @sha", new commits since, and a jump to the tab.
+  indicator(pr, rec, t) {
+    const live = tabOf(rec), status = live?.tab.status ?? null;
+    const moved = this.moved[pr.url];
+    const since = rec.head === pr.sha ? null : moved?.n ? `${moved.n} new commit${moved.n === 1 ? "" : "s"}` : "head moved";
+    return h_flex().h(18).gap(6).items_center().text_size(11).text_color(t.muted)
+      .when(status === "working", (el) => el
+        .child(svg(icon("spinner")).size(11).flex_none().text_color(t.working).spin(900))
+        .child(div().text_color(t.working).child("reviewing…")))
+      .when(status === "blocked", (el) => el.child(div().size(6).rounded(3).bg(t.blocked)).child(div().text_color(t.blocked).child("review needs you")))
+      .when(status !== "working" && status !== "blocked", (el) => el.child(`reviewed @${rec.head.slice(0, 7)}`))
+      .when(Boolean(since), (el) => el.child(div().text_color(t.blocked).child(`· ${since}`)))
+      .when(!live, (el) => el.child(div().text_color(t.dim).child("· tab closed")))
+      .when(Boolean(live), (el) => el.child(h_flex().id(`jump-${pr.url}`).gap(2).items_center().px(4).rounded(4).cursor_pointer()
+        .text_color(t.accent).hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          run("space.select", { id: live.space.id });
+          run("tab.select", { id: rec.tab });
+        })
+        .child("open tab").child(svg(icon("arrow-up-right")).size(10))));
+  }
+
+  row(pr, t, login) {
+    const look = stateLook(pr), kind = chipKind(pr), chip = chipLook(kind, t);
+    const rec = records()[pr.url], busy = this.busy[pr.url], failed = this.failed[pr.url];
+    const others = pr.author !== login && pr.state === "OPEN";
+    const again = rec && (rec.head !== pr.sha || !tabOf(rec));
+    const detail = `mergeable ${pr.mergeable} · merge state ${pr.mergeState} · checks ${pr.ci ?? "none"} · review ${pr.review ?? "none"}`;
+    return h_flex().id(`row-${pr.url}`).w_full().px(8).py(5).gap(8).items_start().rounded(7).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_click(() => exec("open", [pr.url]))
+      .child(svg(icon(look.icon)).size(15).mt(2).flex_none().text_color(look.color))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(h_flex().min_w(0).gap(5)
+          .child(div().flex_none().text_color(t.dim).child(`#${pr.number}`))
+          .child(div().flex_1().min_w(0).truncate().child(pr.title)))
+        .child(h_flex().h(20).gap(6).items_center().text_size(11).text_color(t.muted)
+          .child(div().min_w(0).truncate().child(pr.repoName))
+          .child(div().flex_none().text_color(t.dim).child("·"))
+          .child(div().flex_none().child(pr.author))
+          .child(div().id(`chip-${pr.url}`).flex_none().px(6).h(17).flex().items_center().rounded(9).border_1()
+            .border_color(chip.color).text_color(chip.color).text_size(10.5).tooltip(detail).child(chip.label))
+          .child(div().flex_1())
+          .when(Boolean(busy), (el) => el.child(h_flex().flex_none().gap(4).items_center()
+            .child(svg(icon("spinner")).size(11).text_color(t.working).spin(900)).child(busy)))
+          .when(!busy && others && (!rec || again), (el) => el.child(div().id(`review-${pr.url}`).flex_none().h(20).px(8).flex().items_center()
+            .rounded(6).bg(t.solid).text_color(t.solid_foreground).text_size(11)
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); this.review(pr, cx); })
+            .child(rec ? "Re-review" : "Start AI review"))))
+        .when(Boolean(rec), (el) => el.child(this.indicator(pr, rec, t)))
+        .when(Boolean(failed), (el) => el.child(div().id(`err-${pr.url}`).text_size(11).text_color(GITHUB.closed).truncate()
+          .tooltip(failed ?? "").child(`Review failed: ${failed}`))));
+  }
+
+  group(members, t, login) {
+    if (members.length === 1) return this.row(members[0].pr, t, login);
+    const bottom = members[0].pr;
+    return h_flex().id(`stack-${bottom.url}`).w_full().my(3).items_stretch()
+      .child(div().w(6).ml(4).flex_none().border_l(2).border_t(2).border_b(2).border_color(t.input).rounded_l(4))
+      .child(v_flex().flex_1().min_w(0)
+        .child(h_flex().h(18).px(8).gap(6).items_center().text_size(10.5).text_color(t.dim)
+          .child(`stack (${members.length})`).child(`· ${bottom.repoName}`).child(`· on ${bottom.base}`))
+        .children(members.map((m) => this.row(m.pr, t, login))));
+  }
+
+  section(key, title, groups, t, login) {
+    const count = groups.reduce((n, g) => n + g.length, 0);
+    if (key === "tracked" && !count) return null;
+    const folds = key === "merged", open = !folds || this.mergedOpen;
+    return v_flex().w_full()
+      .child(h_flex().id(`sec-${key}`).h(26).mt(4).px(8).gap(6).items_center().text_size(11).font_semibold().text_color(t.muted)
+        .when(folds, (el) => el.cursor_pointer().rounded(6).hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+          this.mergedOpen = !this.mergedOpen;
+          localStorage.setItem("mergedOpen", String(this.mergedOpen));
+          cx.notify();
+        }).child(svg(icon(open ? "chevron-down" : "chevron-right")).size(12)))
+        .child(title)
+        .child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child(String(count))))
+      .when(open && !count, (el) => el.child(div().px(10).py(4).text_size(12).text_color(t.dim).child("None")))
+      .when(open, (el) => el.children(groups.map((g) => this.group(g, t, login))));
+  }
+
+  render(cx) {
+    const t = theme(), d = this.data, groups = d ? this.grouped() : null;
+    const tracked = Object.keys(records()).length;
+    const body = !d
+      ? [div().p(12).text_size(12).text_color(this.error ? GITHUB.closed : t.dim)
+          .child(this.error ? `Could not load pull requests: ${this.error}` : "Loading pull requests…")]
+      : [
+          ...(this.error ? [div().id("refresh-error").mx(8).my(4).text_size(11).text_color(GITHUB.closed).truncate()
+            .tooltip(this.error).child(`Refresh failed: ${this.error}`)] : []),
+          ...SECTIONS.map(([key, title]) => this.section(key, title, groups[key], t, d.login)).filter(Boolean),
+        ];
+    return v_flex().id("prs").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
+      .text_color(t.foreground).text_size(13)
+      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().font_semibold().child("PRs"))
+        .when(Boolean(d), (el) => el.child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted)
+          .child(`${d.mine.length} mine · ${d.review.length} to review`)))
+        .child(div().flex_1())
+        .when(Boolean(this.at), (el) => el.child(div().text_size(11).text_color(t.dim).child(ago(this.at))))
+        .child(div().id("prs-refresh").size(24).flex().items_center().justify_center().rounded(6).cursor_pointer()
+          .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Refresh")
+          .on_click((_e, cx) => this.refresh(cx))
+          .child(this.loading ? svg(icon("refresh")).size(14).spin(900) : svg(icon("refresh")).size(14))))
+      .child(div().flex_1().min_h(0).relative()
+        .child(v_flex().id("prs-list").absolute().inset_0().overflow_y_scroll().p(6).pb(10).children(body))
+        .child(Scrollbar.vertical("prs-list").absolute().inset_0()))
+      .child(h_flex().flex_none().h(44).px(10).gap(8).items_center().border_t(1).border_color(t.border)
+        .child(div().id("prs-cleanup").flex_none().h(28).px(12).flex().items_center().rounded(7).border_1().border_color(t.border)
+          .text_size(12).cursor_pointer().hover((s) => s.bg(t.hover))
+          .tooltip("Remove review worktrees whose PR is merged or closed, or whose tab is closed")
+          .on_click((_e, cx) => this.cleanUp(cx)).child("Clean up"))
+        .child(div().id("prs-note").flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .tooltip(this.note ?? "").child(this.note ?? `${tracked} review${tracked === 1 ? "" : "s"} tracked`)));
+  }
+}

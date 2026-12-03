@@ -18,6 +18,8 @@
 !/mods/space-tree/
 !/mods/limits/
 !/mods/picker-mine/
+!/mods/prs/
+!/mods/tabs-mine/
 # Written by the app into every mod folder.
 /mods/*/gpui-kit.d.ts
 /mods/*/jsconfig.json
