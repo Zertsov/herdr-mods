@@ -238,7 +238,9 @@ export default class Prs extends View {
     const look = stateLook(pr), kind = chipKind(pr), chip = chipLook(kind, t);
     const rec = records()[pr.url], busy = this.busy[pr.url], failed = this.failed[pr.url];
     const others = pr.author !== login && pr.state === "OPEN";
-    const again = rec && (rec.head !== pr.sha || !tabOf(rec));
+    // A review still working, or waiting on the person, is not offered again.
+    const status = rec ? tabOf(rec)?.tab.status : null;
+    const again = rec && (rec.head !== pr.sha || !tabOf(rec)) && status !== "working" && status !== "blocked";
     const detail = `mergeable ${pr.mergeable} · merge state ${pr.mergeState} · checks ${pr.ci ?? "none"} · review ${pr.review ?? "none"}`;
     return h_flex().id(`row-${pr.url}`).w_full().when(faded, (el) => el.opacity(0.4)).px(8).py(5).gap(8).items_start().rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover))

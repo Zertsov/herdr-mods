@@ -13,7 +13,7 @@
 // Paths may start with "~/". Without the file: space "Reviews", root home,
 // worktrees ~/.cache/herdr-prs/reviews, no clones (reviews start in root).
 
-import { exec, home, appHome, readTextFile, run, shared, setShared, spaces } from "herdr";
+import { exec, home, appHome, panes, readTextFile, run, shared, setShared, spaces } from "herdr";
 import { notFound, trusted } from "./github.js";
 
 export const KEY = "prs.reviews";
@@ -99,18 +99,28 @@ async function prepare(pr, step, cfg) {
   return { dir, repo, head, made };
 }
 
+// The first of a herdr command line tool found: on PATH, else in ~/.local/bin.
+async function tool(name, args) {
+  for (const bin of [name, `${home()}/.local/bin/${name}`]) {
+    try { return await exec(bin, args); } catch (e) { if (notFound(e)) continue; throw e; }
+  }
+  throw new Error(`${name} is not on PATH`);
+}
+
+// The Claude still running in a review's tab, or null (tab closed, or Claude exited
+// and only its shell is left).
+export function agentPane(rec) {
+  return panes().find((p) => p.tab === rec.tab && p.terminal && (p.app === "claude-code" || p.program?.key === "claude")) ?? null;
+}
+
 // herdr-app do prints what it made ({ space, tab, terminal }); run() returns null.
 async function herdr(command, args) {
-  for (const bin of ["herdr-app", `${home()}/.local/bin/herdr-app`]) {
-    let r;
-    // Never retry after a start: a timeout may still have made the tab.
-    try { r = await exec(bin, ["do", command, JSON.stringify(args)]); } catch (e) { if (notFound(e)) continue; throw e; }
-    let out;
-    try { out = JSON.parse(r.stdout); } catch { throw new Error((r.stderr || r.stdout || `${command} failed`).trim()); }
-    if (r.code !== 0 || out.error) throw new Error(out.error ?? `${command} failed`);
-    return out;
-  }
-  throw new Error("herdr-app is not on PATH");
+  // Never retry after a start: a timeout may still have made the tab.
+  const r = await tool("herdr-app", ["do", command, JSON.stringify(args)]);
+  let out;
+  try { out = JSON.parse(r.stdout); } catch { throw new Error((r.stderr || r.stdout || `${command} failed`).trim()); }
+  if (r.code !== 0 || out.error) throw new Error(out.error ?? `${command} failed`);
+  return out;
 }
 
 // Opens the review tab in the configured space (made if missing), in the background.
@@ -126,9 +136,21 @@ async function launch(pr, dir, cfg, agent = null) {
   return { tab: made.tab, space: made.space ?? space?.id ?? null };
 }
 
+// A re-review whose Claude still runs in its tab goes to that Claude, so it keeps
+// what it learned; otherwise a new tab opens.
 export async function start(pr, step, agent) {
   const cfg = await config();
+  const rec = records()[pr.url], pane = rec ? agentPane(rec) : null;
+  // Moving the worktree under a busy agent, or typing into its prompt, breaks its review.
+  if (pane?.status === "working" || pane?.status === "blocked") throw new Error("the review in its tab is not finished");
   const { dir, repo, head, made } = await prepare(pr, step, cfg);
+  if (pane && dir === rec.dir) {
+    step("Sending to agent…");
+    const r = await tool("hc", ["send", pane.terminal, agent?.task ?? `/code-review ${pr.url}`]);
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || "hc send failed").trim());
+    save({ ...records(), [pr.url]: { ...rec, head, at: Date.now() } });
+    return;
+  }
   step("Opening tab…");
   let opened;
   try {
@@ -140,6 +162,8 @@ export async function start(pr, step, agent) {
   }
   const { tab, space } = opened;
   save({ ...records(), [pr.url]: { tab, space, head, at: Date.now(), dir, repo } });
+  // Claude exited in the old tab and only its shell is left: the new tab replaces it.
+  if (rec && rec.tab !== tab) closeTab(rec);
 }
 
 // The live tab of a record, with its space, or null when it was closed.
