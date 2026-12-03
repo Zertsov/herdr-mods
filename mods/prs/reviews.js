@@ -13,7 +13,7 @@
 // Paths may start with "~/". Without the file: space "Reviews", root home,
 // worktrees ~/.cache/herdr-prs/reviews, no clones (reviews start in root).
 
-import { exec, home, appHome, readTextFile, shared, setShared, spaces } from "herdr";
+import { exec, home, appHome, readTextFile, run, shared, setShared, spaces } from "herdr";
 import { notFound, trusted } from "./github.js";
 
 export const KEY = "prs.reviews";
@@ -158,7 +158,14 @@ async function removeWorktree(rec, cfg) {
   await git(["-C", rec.repo, "worktree", "prune"]);
 }
 
-// Drops records (and their worktrees) whose PR is merged or closed, and with
+// Closes a finished review's tab before its folder is deleted. The last tab of
+// a space is left open: closing it would close the whole space.
+function closeTab(rec) {
+  const live = tabOf(rec);
+  if (live && live.space.tabs.length > 1) run("tab.close", { id: rec.tab });
+}
+
+// Drops records (and their worktrees, and for a merged or closed PR its tab) whose PR is merged or closed, and with
 // `closedTabs` also those whose tab is gone. `known`: url -> state from the
 // latest fetch. A PR the fetch saw open is kept; any other is asked of
 // `gh pr view` before its worktree is deleted. Returns { removed, errors }.
@@ -173,6 +180,7 @@ export async function cleanup(known, prState, { closedTabs }) {
       if (!done && !(closedTabs && !tabOf(rec))) continue;
       // A review started meanwhile replaced the record: leave the new one alone.
       if (records()[url]?.at !== rec.at) continue;
+      if (done) closeTab(rec);
       await removeWorktree(rec, cfg);
       const next = { ...records() };
       delete next[url];

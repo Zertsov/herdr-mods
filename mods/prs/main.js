@@ -100,7 +100,7 @@ export default class Prs extends View {
       }
       if (!ok) return;
       await this.checkMoved();
-      // Merged and closed PRs only; closed tabs wait for the Clean up button.
+      // Merged and closed PRs only (their review tabs close too); closed tabs wait for the Clean up button.
       const r = await this.tidy(false);
       if (r?.removed.length || r?.errors.length) this.note = this.summary(r, "Auto clean up");
       cx.notify();
