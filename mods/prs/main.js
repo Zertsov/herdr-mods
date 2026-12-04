@@ -1,18 +1,19 @@
 // PRs panel: my open PRs, PRs waiting for my review, and mine merged in the last
-// 7 days, with stacks grouped and one status chip per PR. A row opens the PR on
-// GitHub. "Start AI review" checks the PR out in a detached worktree and opens a
+// 7 days, with stacks grouped and one status chip per PR. A row opens its detail
+// view (detail.js: merge status, checks, reviews, threads, comments, and Merge on
+// my own ready PRs); its arrow opens the PR on GitHub. "Start AI review" checks the PR out in a detached worktree and opens a
 // Claude /code-review tab in the Reviews space (reviews.js); the row then follows
 // that tab. Refreshes on mount, on the refresh button, and every 2 minutes.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
 import { exec, run, theme, checking } from "herdr";
-import { fetchLists, fetchByUrl, prState, newCommits, stacks, chipKind, trusted, matches } from "./github.js";
+import { fetchLists, fetchByUrl, fetchDetail, merge, prState, newCommits, stacks, chipKind, trusted, matches } from "./github.js";
+import { detailView, canMerge, mergeButton, mergeNote } from "./detail.js";
 import { records, start, cleanup, tabOf, fillAuthors } from "./reviews.js";
+import { icon, GITHUB, stateLook, chipLook, ago, message, stop } from "./look.js";
 
 const EVERY = 2 * 60000;
-const icon = (name) => `mods/prs/${name}.svg`;
-const GITHUB = { open: "#3fb950", draft: "#8b949e", merged: "#a371f7", closed: "#f85149" };
 const SECTIONS = [
   ["mine", "Mine"],
   ["review", "Review requested"],
@@ -21,40 +22,6 @@ const SECTIONS = [
 ];
 // Sections of other people's PRs, shown under author headers.
 const BY_AUTHOR = new Set(["review", "tracked"]);
-
-function stateLook(pr) {
-  if (pr.state === "MERGED") return { icon: "pr-merged", color: GITHUB.merged };
-  if (pr.state === "CLOSED") return { icon: "pr-closed", color: GITHUB.closed };
-  if (pr.draft) return { icon: "pr-draft", color: GITHUB.draft };
-  return { icon: "pr-open", color: GITHUB.open };
-}
-
-function chipLook(kind, t) {
-  switch (kind) {
-    case "merged": return { label: "merged", color: GITHUB.merged };
-    case "closed": return { label: "closed", color: GITHUB.closed };
-    case "draft": return { label: "draft", color: t.dim };
-    case "conflicts": return { label: "conflicts", color: GITHUB.closed };
-    case "ci_failed": return { label: "CI failed", color: GITHUB.closed };
-    case "changes_requested": return { label: "changes requested", color: t.blocked };
-    case "ci_pending": return { label: "CI pending", color: t.working };
-    case "mergeable": return { label: "mergeable", color: GITHUB.open };
-    case "approved": return { label: "approved", color: GITHUB.open };
-    case "review_needed": return { label: "review needed", color: t.muted };
-    default: throw new Error(`Unhandled chip: ${String(kind)}`);
-  }
-}
-
-function ago(ms) {
-  const m = Math.floor((Date.now() - ms) / 60000);
-  if (m < 1) return "just now";
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  return h < 24 ? `${h}h ago` : `${Math.floor(h / 24)}d ago`;
-}
-
-const message = (e) => String(e?.message ?? e);
-const stop = (_e, cx) => cx.stop_propagation();
 
 export default class Prs extends View {
   init(_props, cx) {
@@ -66,6 +33,11 @@ export default class Prs extends View {
     this.failed = {}; // url -> why the last start failed
     this.moved = {}; // url -> { key: "old..new", n: new commits | null }
     this.note = null; // the footer's last cleanup result
+    this.detail = null; // the PR the detail view shows: { pr, x (fetchDetail), error, loading }
+    this.confirm = null; // url whose Merge button asks for a second click
+    this.merging = {}; // url -> true while gh merges it
+    this.mergeNote = {}; // url -> { ok, text }: what the last merge did
+    this.showBots = false; // bot comments in the detail view
     // Folded sections by key, saved. Merged starts folded (an older "mergedOpen" carries over).
     try { this.folded = JSON.parse(localStorage.getItem("folded") ?? "null"); } catch { this.folded = null; }
     if (!this.folded || typeof this.folded !== "object") this.folded = { merged: localStorage.getItem("mergedOpen") !== "true" };
@@ -184,6 +156,68 @@ export default class Prs extends View {
     return r.errors.length ? `${head}, ${r.errors.length} failed: ${r.errors[0]}` : head;
   }
 
+  openDetail(pr, cx) {
+    this.detail = { pr, x: null, error: null, loading: false };
+    this.loadDetail(pr, cx);
+  }
+
+  closeDetail(cx) {
+    this.detail = null;
+    cx.notify();
+  }
+
+  loadDetail(pr, cx) {
+    const d = this.detail;
+    if (!d || d.pr.url !== pr.url || d.loading) return;
+    d.loading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const x = await fetchDetail(pr);
+        d.x = x;
+        d.error = null;
+      } catch (e) {
+        d.error = message(e);
+      } finally {
+        d.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // First click arms the button for 5 seconds; the second merges. Before merging,
+  // GitHub is asked again: the head must still be the commit the person saw, and
+  // the PR must still be ready.
+  askMerge(pr, cx) {
+    if (this.merging[pr.url]) return;
+    if (this.confirm !== pr.url) {
+      this.confirm = pr.url;
+      delete this.mergeNote[pr.url];
+      cx.timer.after(5000, (cx) => { if (this.confirm === pr.url) { this.confirm = null; cx.notify(); } });
+      cx.notify();
+      return;
+    }
+    this.confirm = null;
+    this.merging[pr.url] = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const fresh = await fetchDetail(pr);
+        if (fresh.pr.sha !== pr.sha) throw new Error("new commits since you looked: refresh and check again");
+        if (!canMerge(fresh.pr, this.data?.login, fresh)) throw new Error(`not ready any more (${String(fresh.pr.mergeState).toLowerCase()})`);
+        await merge(pr.url, pr.sha, fresh);
+        this.mergeNote[pr.url] = { ok: true, text: fresh.queue ? "Added to the merge queue" : "Merged" };
+      } catch (e) {
+        this.mergeNote[pr.url] = { ok: false, text: `Merge failed: ${message(e)}` };
+      } finally {
+        delete this.merging[pr.url];
+        cx.notify();
+        this.refresh(cx);
+        if (this.detail?.pr.url === pr.url) this.loadDetail(this.detail.pr, cx);
+      }
+    });
+  }
+
   cleanUp(cx) {
     this.note = "Cleaning up…";
     cx.notify();
@@ -247,12 +281,17 @@ export default class Prs extends View {
     const detail = `mergeable ${pr.mergeable} · merge state ${pr.mergeState} · checks ${pr.ci ?? "none"} · review ${pr.review ?? "none"}`;
     return h_flex().id(`row-${pr.url}`).w_full().when(faded, (el) => el.opacity(0.4)).px(8).py(5).gap(8).items_start().rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .on_click(() => exec("open", [pr.url]))
+      .on_click((_e, cx) => this.openDetail(pr, cx))
       .child(svg(icon(look.icon)).size(15).mt(2).flex_none().text_color(look.color))
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(h_flex().min_w(0).gap(5)
           .child(div().flex_none().text_color(t.dim).child(`#${pr.number}`))
-          .child(div().flex_1().min_w(0).truncate().child(pr.title)))
+          .child(div().flex_1().min_w(0).truncate().child(pr.title))
+          .child(div().id(`gh-${pr.url}`).flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Open on GitHub")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [pr.url]); })
+            .child(svg(icon("arrow-up-right")).size(11))))
         .child(h_flex().h(20).gap(6).items_center().text_size(11).text_color(t.muted)
           .child(div().min_w(0).truncate().child(pr.repoName))
           .child(div().flex_none().text_color(t.dim).child("·"))
@@ -265,12 +304,14 @@ export default class Prs extends View {
           .when(others && !trusted(pr), (el) => el.child(div().id(`untrusted-${pr.url}`).flex_none().text_size(10.5).text_color(t.dim)
             .tooltip(`${pr.fork ? "From a fork" : `Author is ${String(pr.association ?? "unknown").toLowerCase()}`}: the review agent asks before commands and writes`)
             .child("untrusted")))
+          .when(!busy && canMerge(pr, login), (el) => el.child(mergeButton(this, t, pr, null, `merge-${pr.url}`)))
           .when(!busy && others && (!rec || again), (el) => el.child(div().id(`review-${pr.url}`).flex_none().h(20).px(8).flex().items_center()
             .rounded(6).bg(t.solid).text_color(t.solid_foreground).text_size(11)
             .on_mouse_down("left", stop)
             .on_click((_e, cx) => { cx.stop_propagation(); this.review(pr, cx); })
             .child(rec ? "Re-review" : "Start AI review"))))
         .when(Boolean(rec), (el) => el.child(this.indicator(pr, rec, t)))
+        .when(Boolean(this.mergeNote[pr.url]), (el) => el.child(mergeNote(this, t, pr)))
         .when(Boolean(failed), (el) => el.child(div().id(`err-${pr.url}`).text_size(11).text_color(GITHUB.closed).truncate()
           .tooltip(failed ?? "").child(`Review failed: ${failed}`))));
   }
@@ -356,7 +397,12 @@ export default class Prs extends View {
   }
 
   render(cx) {
-    const t = theme(), d = this.data, groups = d ? this.grouped() : null;
+    const t = theme(), d = this.data;
+    if (this.detail) {
+      return v_flex().id("prs").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
+        .text_color(t.foreground).text_size(13).children(detailView(this, t, d?.login));
+    }
+    const groups = d ? this.grouped() : null;
     const tracked = Object.keys(records()).length;
     const body = !d
       ? [div().p(12).text_size(12).text_color(this.error ? GITHUB.closed : t.dim)

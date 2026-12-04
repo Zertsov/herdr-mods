@@ -34,7 +34,8 @@ export async function gh(args, timeout = 60000) {
 
 async function graphql(query, vars = {}) {
   const args = ["api", "graphql", "-f", `query=${query}`];
-  for (const [k, v] of Object.entries(vars)) args.push("-f", `${k}=${v}`);
+  // -F sends numbers typed (Int!); -f sends strings as they are.
+  for (const [k, v] of Object.entries(vars)) args.push(typeof v === "number" ? "-F" : "-f", `${k}=${v}`);
   let out;
   try { out = await gh(args); } catch (e) {
     // Partial data (one unreadable PR among several) still counts.
@@ -180,4 +181,89 @@ export function chipKind(pr) {
   if (pr.mergeState === "CLEAN" || pr.mergeState === "HAS_HOOKS") return "mergeable";
   if (pr.review === "APPROVED") return "approved";
   return "review_needed";
+}
+
+// ---- One PR in full: the panel's detail view, and merging from it ----
+
+const DETAIL = `query($url: URI!, $n: Int!) { resource(url: $url) { ... on PullRequest {
+  ${FIELDS}
+  body additions deletions changedFiles isMergeQueueEnabled isInMergeQueue autoMergeRequest { enabledAt }
+  repository { viewerDefaultMergeMethod viewerPermission }
+  reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
+  latestReviews(first: 20) { nodes { author { login __typename } state body submittedAt url } }
+  reviewThreads(first: 100) { nodes { isResolved isOutdated path line
+    comments(first: 1) { totalCount nodes { author { login } body url createdAt } } } }
+  comments(last: 20) { nodes { author { login __typename } body url createdAt } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+    __typename
+    ... on CheckRun { name conclusion status detailsUrl isRequired(pullRequestNumber: $n) }
+    ... on StatusContext { context state targetUrl isRequired(pullRequestNumber: $n) } } } } } } }
+} } }`;
+
+// A check's outcome: failed | pending | passed | skipped.
+function checkState(c) {
+  if (c.__typename === "StatusContext") {
+    if (c.state === "SUCCESS") return "passed";
+    return c.state === "PENDING" || c.state === "EXPECTED" ? "pending" : "failed";
+  }
+  if (c.status !== "COMPLETED") return "pending";
+  if (c.conclusion === "SUCCESS" || c.conclusion === "NEUTRAL") return "passed";
+  return c.conclusion === "SKIPPED" ? "skipped" : "failed";
+}
+
+const isBot = (a) => a?.__typename === "Bot" || /\[bot\]$/.test(a?.login ?? "");
+
+// Everything the detail view shows about one PR, fetched fresh.
+export async function fetchDetail(pr) {
+  const n = (await graphql(DETAIL, { url: pr.url, n: pr.number })).resource;
+  if (!n?.url) throw new Error("GitHub did not return the PR");
+  const contexts = n.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [];
+  const threads = n.reviewThreads.nodes;
+  return {
+    pr: toPr(n),
+    body: n.body ?? "",
+    additions: n.additions, deletions: n.deletions, files: n.changedFiles,
+    queue: n.isMergeQueueEnabled, inQueue: n.isInMergeQueue, auto: Boolean(n.autoMergeRequest),
+    method: n.repository.viewerDefaultMergeMethod, // MERGE | SQUASH | REBASE
+    canMerge: ["WRITE", "MAINTAIN", "ADMIN"].includes(n.repository.viewerPermission),
+    requested: n.reviewRequests.nodes.map((r) => r.requestedReviewer?.login ?? r.requestedReviewer?.name).filter(Boolean),
+    reviews: n.latestReviews.nodes.map((r) => ({ author: r.author?.login ?? "ghost", bot: isBot(r.author), state: r.state, body: r.body ?? "", at: r.submittedAt, url: r.url })),
+    threads: threads.filter((t) => !t.isResolved).map((t) => {
+      const c = t.comments.nodes[0];
+      return { path: t.path, line: t.line, outdated: t.isOutdated, replies: t.comments.totalCount - 1, author: c?.author?.login ?? "ghost", body: c?.body ?? "", url: c?.url, at: c?.createdAt };
+    }),
+    resolved: threads.filter((t) => t.isResolved).length,
+    comments: n.comments.nodes.map((c) => ({ author: c.author?.login ?? "ghost", bot: isBot(c.author), body: c.body ?? "", url: c.url, at: c.createdAt })),
+    checks: contexts.map((c) => ({ name: c.name ?? c.context, state: checkState(c), required: Boolean(c.isRequired), url: c.detailsUrl ?? c.targetUrl ?? null })),
+  };
+}
+
+// Merges exactly the commit the person saw (`sha`): GitHub refuses if the head
+// moved. With a merge queue gh queues it (no method); otherwise the repo's default
+// method. The branch stays: PRs stacked on it would close with it.
+export async function merge(url, sha, { queue, method }) {
+  const args = ["pr", "merge", url, "--match-head-commit", sha];
+  if (!queue) args.push({ MERGE: "--merge", SQUASH: "--squash", REBASE: "--rebase" }[method] ?? "--merge");
+  return (await gh(args, 120000)).trim();
+}
+
+// Markdown as plain text for a narrow panel: no HTML comments, tags or images,
+// links as their text, at most `max` characters.
+export function plain(md, max = 400) {
+  const s = String(md ?? "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/<[^>]+>/g, "")
+    .replace(/\r/g, "")
+    .replace(/^\s*([-*_])(\s*\1){2,}\s*$/gm, "") // rules: --- *** ___
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "") // heading marks
+    .replace(/^\s*>\s?/gm, "") // quote marks
+    .replace(/(\*\*|__)(.+?)\1/g, "$2") // bold
+    .replace(/`([^`\n]+)`/g, "$1") // inline code
+    .replace(/^```.*$/gm, "") // code fences
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return s.length > max ? `${s.slice(0, max).trimEnd()}…` : s;
 }
