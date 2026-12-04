@@ -9,6 +9,10 @@
 // tree and Pinned and waits in a folding section at the bottom, above the weekly
 // limits. Only you wake it (the x, or the key again); closing the tab drops it.
 //
+// History: every tab shown, across spaces, like a browser's or Slack's history.
+// "space-tree.back" / "space-tree.forward" (cmd-[ / cmd-] in keys.json) walk it;
+// a tab shown after going back drops the forward part; closed tabs are skipped.
+//
 // By author: a space's layers button groups its tabs under the GitHub login of the
 // PR each one reviews (from the prs mod's "prs.reviews" records), in folding groups;
 // tabs that review no PR go under "Other". Meant for the Reviews space.
@@ -26,6 +30,7 @@ const SNOOZED = "space-tree.snoozed"; // shared: [{ id: tab id, at: ms it was sn
 const BY_AUTHOR = "space-tree.byAuthor"; // shared: ids of spaces shown grouped by author
 const REVIEWS = "prs.reviews"; // shared, written by the prs mod: { [pr url]: { tab, author, … } }
 const OTHER = "Other";
+const HISTORY_MAX = 100;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -176,6 +181,9 @@ export default class SpaceTree extends View {
       this.lookAll(cx);
       cx.timer.every(LOOK_EVERY, (cx) => this.lookAll(cx));
     }
+    this.history = []; // tab ids, oldest first
+    this.at = -1; // index of the shown tab in history
+    this.going = null; // the tab back/forward is moving to: not a new visit
     // Key commands from keys.json ("ctrl-b d": "space-tree.snooze").
     cx.spawn(async (cx) => {
       for (;;) {
@@ -184,9 +192,37 @@ export default class SpaceTree extends View {
           const tab = spaces().find((w) => w.active)?.tabs.find((tab) => tab.active);
           if (tab) this.toggleSnooze(tab.id);
         }
+        if (c === "back") this.go(-1);
+        if (c === "forward") this.go(1);
         cx.notify();
       }
     });
+  }
+
+  // Notes the shown tab as a visit, unless back/forward moved to it.
+  track(sp) {
+    const shown = sp.find((w) => w.active)?.tabs.find((tab) => tab.active)?.id;
+    if (!shown || shown === this.history[this.at]) return;
+    if (shown === this.going) {
+      this.going = null;
+      return;
+    }
+    this.going = null;
+    this.history = [...this.history.slice(0, this.at + 1), shown].slice(-HISTORY_MAX);
+    this.at = this.history.length - 1;
+  }
+
+  // Moves `step` (-1 back, 1 forward) to the nearest tab in history that still exists.
+  go(step) {
+    const live = new Set(spaces().flatMap((w) => w.tabs.map((tab) => tab.id)));
+    for (let i = this.at + step; i >= 0 && i < this.history.length; i += step) {
+      const id = this.history[i];
+      if (!live.has(id) || id === this.history[this.at]) continue;
+      this.at = i;
+      this.going = id;
+      run("tab.select", { id });
+      return;
+    }
   }
 
   // One pass over every tab's lead pane, one at a time; a pass never overlaps the last.
@@ -435,6 +471,7 @@ export default class SpaceTree extends View {
   render() {
     const t = theme();
     const sp = spaces();
+    this.track(sp);
     const colors = spaceColors(sp);
     const fillOf = (w) => {
       if (w.name === "~") return t.dim;
