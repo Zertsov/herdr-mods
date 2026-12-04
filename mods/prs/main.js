@@ -8,7 +8,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
 import { exec, run, theme, checking } from "herdr";
-import { fetchLists, fetchByUrl, fetchDetail, merge, prState, newCommits, stacks, chipKind, trusted, matches } from "./github.js";
+import { fetchLists, fetchByUrl, fetchDetail, merge, requestReview, prState, newCommits, stacks, chipKind, trusted, matches } from "./github.js";
 import { detailView, canMerge, mergeButton, mergeNote } from "./detail.js";
 import { records, start, cleanup, tabOf, fillAuthors } from "./reviews.js";
 import { icon, GITHUB, stateLook, chipLook, ago, message, stop } from "./look.js";
@@ -38,6 +38,8 @@ export default class Prs extends View {
     this.merging = {}; // url -> true while gh merges it
     this.mergeNote = {}; // url -> { ok, text }: what the last merge did
     this.showBots = false; // bot comments in the detail view
+    this.requesting = {}; // "url\0login" -> true while a re-request runs
+    this.requestNote = {}; // url -> the last re-request error
     // Folded sections by key, saved. Merged starts folded (an older "mergedOpen" carries over).
     try { this.folded = JSON.parse(localStorage.getItem("folded") ?? "null"); } catch { this.folded = null; }
     if (!this.folded || typeof this.folded !== "object") this.folded = { merged: localStorage.getItem("mergedOpen") !== "true" };
@@ -185,6 +187,25 @@ export default class Prs extends View {
     });
   }
 
+  reRequest(pr, login, cx) {
+    const key = `${pr.url}\0${login}`;
+    if (this.requesting[key]) return;
+    this.requesting[key] = true;
+    delete this.requestNote[pr.url];
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await requestReview(pr, login);
+      } catch (e) {
+        this.requestNote[pr.url] = `Re-request of ${login} failed: ${message(e)}`;
+      } finally {
+        delete this.requesting[key];
+        cx.notify();
+        if (this.detail?.pr.url === pr.url) this.loadDetail(this.detail.pr, cx);
+      }
+    });
+  }
+
   // First click arms the button for 5 seconds; the second merges. Before merging,
   // GitHub is asked again: the head must still be the commit the person saw, and
   // the PR must still be ready.
@@ -281,17 +302,17 @@ export default class Prs extends View {
     const detail = `mergeable ${pr.mergeable} · merge state ${pr.mergeState} · checks ${pr.ci ?? "none"} · review ${pr.review ?? "none"}`;
     return h_flex().id(`row-${pr.url}`).w_full().when(faded, (el) => el.opacity(0.4)).px(8).py(5).gap(8).items_start().rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.openDetail(pr, cx))
+      .on_click((e, cx) => (e.modifiers.platform ? exec("open", [pr.url]) : this.openDetail(pr, cx)))
       .child(svg(icon(look.icon)).size(15).mt(2).flex_none().text_color(look.color))
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(h_flex().min_w(0).gap(5)
           .child(div().flex_none().text_color(t.dim).child(`#${pr.number}`))
           .child(div().flex_1().min_w(0).truncate().child(pr.title))
-          .child(div().id(`gh-${pr.url}`).flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer()
-            .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Open on GitHub")
+          .child(div().id(`gh-${pr.url}`).flex_none().p(3).rounded(4).text_color(t.muted).cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Open on GitHub (or ⌘-click the row)")
             .on_mouse_down("left", stop)
             .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [pr.url]); })
-            .child(svg(icon("arrow-up-right")).size(11))))
+            .child(svg(icon("arrow-up-right")).size(13))))
         .child(h_flex().h(20).gap(6).items_center().text_size(11).text_color(t.muted)
           .child(div().min_w(0).truncate().child(pr.repoName))
           .child(div().flex_none().text_color(t.dim).child("·"))

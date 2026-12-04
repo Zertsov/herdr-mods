@@ -190,7 +190,7 @@ const DETAIL = `query($url: URI!, $n: Int!) { resource(url: $url) { ... on PullR
   body additions deletions changedFiles isMergeQueueEnabled isInMergeQueue autoMergeRequest { enabledAt }
   repository { viewerDefaultMergeMethod viewerPermission }
   reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
-  latestReviews(first: 20) { nodes { author { login __typename } state body submittedAt url } }
+  reviews(last: 50) { nodes { author { login __typename } state body submittedAt url } }
   reviewThreads(first: 100) { nodes { isResolved isOutdated path line
     comments(first: 1) { totalCount nodes { author { login } body url createdAt } } } }
   comments(last: 20) { nodes { author { login __typename } body url createdAt } }
@@ -212,6 +212,26 @@ function checkState(c) {
 }
 
 const isBot = (a) => a?.__typename === "Bot" || /\[bot\]$/.test(a?.login ?? "");
+const VERDICT = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
+
+// One entry per reviewer (not the PR's author: their thread replies count as
+// reviews too), oldest first. State: their last approval, change request or
+// dismissal, else "commented"; text and time: their latest review with text,
+// else their latest. Built from all reviews because latestReviews drops a
+// reviewer as soon as they are re-requested.
+function perReviewer(nodes, author) {
+  const by = new Map();
+  for (const r of nodes) {
+    const login = r.author?.login ?? "ghost";
+    if (login === author) continue;
+    const cur = by.get(login) ?? { author: login, bot: isBot(r.author), state: "COMMENTED", body: "", at: null, url: null };
+    if (VERDICT.has(r.state)) cur.state = r.state;
+    if (r.body?.trim() || !cur.body) Object.assign(cur, { body: r.body ?? "", at: r.submittedAt, url: r.url });
+    by.delete(login);
+    by.set(login, cur); // latest reviewer last
+  }
+  return [...by.values()];
+}
 
 // Everything the detail view shows about one PR, fetched fresh.
 export async function fetchDetail(pr) {
@@ -227,7 +247,7 @@ export async function fetchDetail(pr) {
     method: n.repository.viewerDefaultMergeMethod, // MERGE | SQUASH | REBASE
     canMerge: ["WRITE", "MAINTAIN", "ADMIN"].includes(n.repository.viewerPermission),
     requested: n.reviewRequests.nodes.map((r) => r.requestedReviewer?.login ?? r.requestedReviewer?.name).filter(Boolean),
-    reviews: n.latestReviews.nodes.map((r) => ({ author: r.author?.login ?? "ghost", bot: isBot(r.author), state: r.state, body: r.body ?? "", at: r.submittedAt, url: r.url })),
+    reviews: perReviewer(n.reviews.nodes, n.author?.login),
     threads: threads.filter((t) => !t.isResolved).map((t) => {
       const c = t.comments.nodes[0];
       return { path: t.path, line: t.line, outdated: t.isOutdated, replies: t.comments.totalCount - 1, author: c?.author?.login ?? "ghost", body: c?.body ?? "", url: c?.url, at: c?.createdAt };
@@ -245,6 +265,12 @@ export async function merge(url, sha, { queue, method }) {
   const args = ["pr", "merge", url, "--match-head-commit", sha];
   if (!queue) args.push({ MERGE: "--merge", SQUASH: "--squash", REBASE: "--rebase" }[method] ?? "--merge");
   return (await gh(args, 120000)).trim();
+}
+
+// Asks `login` to review the PR again (GitHub's re-request: a reviewer who
+// already reviewed gets a fresh request and a notification).
+export async function requestReview(pr, login) {
+  await gh(["api", "-X", "POST", `repos/${pr.repo}/pulls/${pr.number}/requested_reviewers`, "-f", `reviewers[]=${login}`]);
 }
 
 // Markdown as plain text for a narrow panel: no HTML comments, tags or images,

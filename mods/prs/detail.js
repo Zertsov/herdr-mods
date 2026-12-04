@@ -117,7 +117,23 @@ function checksBox(t, x) {
     div().text_size(11.5).text_color(t.dim).child(`${passed} passed${skipped ? ` · ${skipped} skipped` : ""}`));
 }
 
-function reviewsBox(t, x) {
+// On my own open PR: "Re-request" for a person who reviewed, "requested" while
+// their request is pending.
+function reRequest(v, t, x, r, login) {
+  const p = x.pr;
+  if (r.bot || r.author === login || p.author !== login || p.state !== "OPEN") return null;
+  if (x.requested.includes(r.author)) return div().flex_none().text_size(10.5).text_color(t.dim).child("requested");
+  const key = `${p.url}\0${r.author}`, busy = Boolean(v.requesting[key]);
+  return h_flex().id(`rereq-${r.author}`).flex_none().h(20).px(7).gap(4).items_center().rounded(6).border_1().border_color(t.border)
+    .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+    .tooltip(`Ask ${r.author} to review again`)
+    .on_mouse_down("left", stop)
+    .on_click((_e, cx) => { cx.stop_propagation(); v.reRequest(p, r.author, cx); })
+    .when(busy, (el) => el.child(svg(icon("spinner")).size(10).spin(900)))
+    .child(busy ? "Requesting…" : "Re-request");
+}
+
+function reviewsBox(v, t, x, login) {
   if (!x.reviews.length && !x.requested.length) return null;
   const look = REVIEW(t);
   return box(t, "Reviews", x.reviews.length,
@@ -129,9 +145,11 @@ function reviewsBox(t, x) {
         div().flex_none().text_color(l.color).child(l.label),
         div().flex_1(),
         div().flex_none().text_size(11).text_color(t.dim).child(when(r.at)),
+        reRequest(v, t, x, r, login),
       ], plain(r.body, r.bot ? 300 : 600), r.url);
     }),
-    x.requested.length ? div().text_size(11.5).text_color(t.dim).child(`Waiting on ${x.requested.join(", ")}`) : null);
+    x.requested.length ? div().text_size(11.5).text_color(t.dim).child(`Waiting on ${x.requested.join(", ")}`) : null,
+    v.requestNote[x.pr.url] ? div().text_size(11).text_color(GITHUB.closed).child(v.requestNote[x.pr.url]) : null);
 }
 
 function threadsBox(t, x) {
@@ -174,7 +192,10 @@ export function detailView(v, t, login) {
       .child(svg(icon("chevron-left")).size(14)).child(div().text_size(12.5).child("PRs")))
     .child(div().flex_1())
     .child(iconButton("det-refresh", "refresh", "Refresh this PR", (_e, cx) => v.loadDetail(d.pr, cx), d.loading))
-    .child(iconButton("det-open", "arrow-up-right", "Open on GitHub", () => openUrl(p.url)));
+    .child(h_flex().id("det-open").h(26).px(8).gap(4).items_center().rounded(6).border_1().border_color(t.border).cursor_pointer()
+      .text_size(12).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("Open on GitHub")
+      .on_click(() => openUrl(p.url))
+      .child("GitHub").child(svg(icon("arrow-up-right")).size(12)));
   const title = v_flex().w_full().gap(4)
     .child(h_flex().gap(6).items_start()
       .child(svg(icon(look.icon)).size(15).mt(2).flex_none().text_color(look.color))
@@ -197,7 +218,7 @@ export function detailView(v, t, login) {
       canMerge(p, login, x) ? h_flex().pt(2).gap(8).items_center().child(mergeButton(v, t, p, x, "det-merge"))
         .child(div().text_size(11).text_color(t.dim).child(x.queue ? "merge queue" : `${x.method.toLowerCase()} · branch kept`)) : null,
       mergeNote(v, t, p)));
-    rows.push(checksBox(t, x), reviewsBox(t, x), threadsBox(t, x), commentsBox(v, t, x));
+    rows.push(checksBox(t, x), reviewsBox(v, t, x, login), threadsBox(t, x), commentsBox(v, t, x));
     rows.push(box(t, "Description", null, div().w_full().text_size(12).text_color(t.muted).child(plain(x.body, 1500) || "No description")));
   }
   const body = div().flex_1().min_h(0).relative()
