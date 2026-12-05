@@ -39,8 +39,10 @@ Later runs `git pull --ff-only`. Work on it in place: `cd ~/.config/herdr-app &&
   without a local clone, the worktree folder, and where clones live per GitHub owner. Same-repo
   PRs by org members run `claude --dangerously-skip-permissions`; fork PRs and other authors run
   with permission prompts and without the checkout's settings, hooks and MCP servers.
-- **Limits:** a Claude Code login (macOS keychain, `Claude Code-credentials`) and a Codex login
-  (`~/.codex/auth.json`). Tokens are read at each refresh, sent only to their own API, never
+- **Limits:** a Claude Code login and a Codex login (`~/.codex/auth.json`). Claude's comes from
+  the macOS keychain (`Claude Code-credentials`), else `~/.claude/.credentials.json`; when that is
+  missing or expired (Herdr on Windows with Claude Code in WSL), from another machine's
+  `~/.claude/.credentials.json`. Tokens are read at each refresh, sent only to their own API, never
   stored and never refreshed here. The usage endpoints (`api.anthropic.com/api/oauth/usage`,
   `chatgpt.com/backend-api/wham/usage`) are the ones the CLIs use and are not documented, so
   they can change.

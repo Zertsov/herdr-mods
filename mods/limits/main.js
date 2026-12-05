@@ -3,7 +3,8 @@
 //
 // Sources (the same ones the CLIs use for /usage and /status):
 // - Claude: GET api.anthropic.com/api/oauth/usage, `limits[]` with group "weekly",
-//   using Claude Code's own login from the macOS keychain ("Claude Code-credentials").
+//   using Claude Code's own login: the macOS keychain ("Claude Code-credentials"), else
+//   ~/.claude/.credentials.json here or on another machine (e.g. WSL).
 // - Codex: GET chatgpt.com/backend-api/wham/usage, `rate_limit.primary_window`
 //   (604800 s = a week), using ~/.codex/auth.json.
 // Tokens are read fresh each time, never stored, and never refreshed here: the CLIs
@@ -11,7 +12,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, readTextFile, home, theme, layout, checking } from "herdr";
+import { exec, readTextFile, home, theme, layout, checking, window, machines } from "herdr";
 
 const EVERY = 5 * 60000;
 const CLAUDE = "#d97757";
@@ -27,23 +28,48 @@ function find(node, id) {
 }
 const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
-async function claudeToken() {
+function oauth(text) {
+  try {
+    return JSON.parse(text).claudeAiOauth ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function keychainLogin() {
   const user = home().split("/").pop();
   for (const args of [["-a", user], []]) {
-    const r = await exec("security", ["find-generic-password", "-s", "Claude Code-credentials", ...args, "-w"]);
-    if (r.code !== 0) continue;
-    try {
-      const t = JSON.parse(r.stdout).claudeAiOauth?.accessToken;
-      if (t) return t;
-    } catch {}
+    const r = await exec("security", ["find-generic-password", "-s", "Claude Code-credentials", ...args, "-w"]).catch(() => null);
+    const login = r?.code === 0 ? oauth(r.stdout) : null;
+    if (login?.accessToken) return login;
   }
   return null;
+}
+
+async function machineLogin(on) {
+  const r = await exec("cat", [".claude/.credentials.json"], { on, timeout: 10000 }).catch(() => null);
+  return r?.code === 0 ? oauth(r.stdout) : null;
+}
+
+const live = (login) => !!login?.accessToken && !(login.expiresAt < Date.now());
+
+// This computer's login first: the macOS keychain, else ~/.claude/.credentials.json.
+// When that is missing or expired (Herdr on Windows with Claude Code in WSL), the
+// other machines' ~/.claude/.credentials.json are tried; the live one lasting longest wins.
+async function claudeToken() {
+  const local = window()?.platform === "macos" ? await keychainLogin() : null;
+  const here = local ?? oauth(await readTextFile(`${home()}/.claude/.credentials.json`).catch(() => null));
+  if (live(here)) return here.accessToken;
+  const others = machines().filter((m) => m.name && m.layout !== "unavailable");
+  const logins = (await Promise.all(others.map((m) => machineLogin(m.name)))).filter(live);
+  logins.sort((a, b) => (b.expiresAt ?? Infinity) - (a.expiresAt ?? Infinity));
+  return logins[0]?.accessToken ?? here?.accessToken ?? null;
 }
 
 // [{ label, percent, resets }] or throws.
 async function claudeLimits() {
   const token = await claudeToken();
-  if (!token) throw new Error("No Claude Code login in the keychain");
+  if (!token) throw new Error("No Claude Code login found");
   const r = await fetch("https://api.anthropic.com/api/oauth/usage", {
     headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20" },
   });
