@@ -89,7 +89,8 @@
     "ctrl-b 7": "tab.select:7",
     "ctrl-b 8": "tab.select:8",
     "ctrl-b 9": "tab.select:9",
-    "ctrl-b d": "space-tree.snooze"
+    "ctrl-b d": "space-tree.snooze",
+    "ctrl-b m": "space-tree.machines"
   },
   "terminal": {
     "cmd-f": "terminal.search",

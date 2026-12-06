@@ -16,6 +16,12 @@
 // By author: a space's layers button groups its tabs under the GitHub login of the
 // PR each one reviews (from the prs mod's "prs.reviews" records), in folding groups;
 // tabs that review no PR go under "Other". Meant for the Reviews space.
+//
+// Machines: once another machine is connected (hc machine ls), spaces sit under a
+// folding header per machine, this computer first. A folded machine shows how many
+// spaces it holds and its loudest status; one that is offline or still connecting
+// says so. "space-tree.machines" (ctrl-b m in keys.json) folds every other machine
+// away, or brings them back.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
@@ -31,6 +37,7 @@ const BY_AUTHOR = "space-tree.byAuthor"; // shared: ids of spaces shown grouped 
 const REVIEWS = "prs.reviews"; // shared, written by the prs mod: { [pr url]: { tab, author, … } }
 const OTHER = "Other";
 const HISTORY_MAX = 100;
+const machineKey = (name) => `machine:${name ?? ""}`; // its entry in the folded set
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -194,6 +201,7 @@ export default class SpaceTree extends View {
         }
         if (c === "back") this.go(-1);
         if (c === "forward") this.go(1);
+        if (c === "machines") this.foldRemotes();
         cx.notify();
       }
     });
@@ -354,6 +362,44 @@ export default class SpaceTree extends View {
     cx.notify();
   }
 
+  // This computer (null), then the other machines by name: connected ones and any a space names.
+  machineNames(sp) {
+    const others = new Set([...machines().map((m) => m.name), ...sp.map((w) => w.machine)].filter(Boolean));
+    return [null, ...[...others].sort((a, b) => a.localeCompare(b))];
+  }
+
+  // Folds every other machine; when they all are folded already, opens them again.
+  foldRemotes() {
+    const keys = this.machineNames(spaces()).filter(Boolean).map(machineKey);
+    if (!keys.length) return;
+    const allFolded = keys.every((k) => this.folded.has(k));
+    for (const k of keys) allFolded ? this.folded.delete(k) : this.folded.add(k);
+    localStorage.setItem("folded", JSON.stringify([...this.folded]));
+  }
+
+  // state: the machine's layout, "loading" | "ready" | "unavailable".
+  machineRow(t, name, state, list, open) {
+    const id = `mc-${name ?? ""}`;
+    const off = state === "unavailable";
+    const note = off ? "offline" : state === "loading" ? "connecting" : null;
+    const loud = ["blocked", "done", "working"].find((st) => list.some((w) => w.status === st));
+    return h_flex().id(id).h(26).px(4).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_hover((on, cx) => { if (on) this.hovered = id; else if (this.hovered === id) this.hovered = null; cx.notify(); })
+      .on_click((_e, cx) => this.fold(machineKey(name), cx))
+      .child(div().p(3).flex_none().text_color(t.dim).child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11)))
+      .child(svg(`mods/workspace-chrome/${name ? "server" : "monitor"}.svg`).size(12).flex_none().text_color(off ? t.dim : t.muted))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(off ? t.dim : t.muted).child(name ?? "This computer"))
+      .when(Boolean(note), (el) => el.child(div().flex_none().text_size(10.5).text_color(off ? t.blocked : t.dim).child(note)))
+      .when(!open && list.length > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(String(list.length))))
+      .when(!open && Boolean(loud), (el) => el.child(this.status(t, loud, true)))
+      .when(this.hovered === id && !off, (el) => el.child(div().id(`add-${id}`).flex_none().p(3).rounded(4).text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(name ? `New space on ${name}` : "New space on this computer")
+        .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: name ?? "" }); })
+        .child(svg("mods/workspace-chrome/plus.svg").size(12))));
+  }
+
   // working: spinner; blocked: "Needs you"; done: a dot (the blue one); idle: a ring.
   status(t, st, compact = false) {
     if (!st) return null;
@@ -391,8 +437,7 @@ export default class SpaceTree extends View {
       .child(h_flex().id(`name-${w.id}`).flex_1().min_w(0).gap(8).items_center().cursor_pointer()
         .on_click((_e, cx) => (w.active ? this.fold(w.id, cx) : run("space.select", { id: w.id })))
         .child(this.avatar(t, w, fill))
-        .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(w.name))
-        .when(Boolean(w.machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(w.machine))))
+        .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(w.name)))
       .when(!open && hidden > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(String(hidden))))
       .when(!open && (w.status === "blocked" || w.status === "done" || w.status === "working"), (el) => el.child(this.status(t, w.status, true)))
       .when(grouped || this.hovered === id, (el) => el.child(div().id(`by-author-${w.id}`).flex_none().p(3).rounded(4).cursor_pointer()
@@ -512,7 +557,11 @@ export default class SpaceTree extends View {
 
     const rows = [];
     if (collapsed) {
-      for (const w of sp) rows.push(this.railRow(t, w, fillOf(w)));
+      sp.forEach((w, i) => {
+        // A line where the next machine's spaces begin.
+        if (i > 0 && (w.machine ?? null) !== (sp[i - 1].machine ?? null)) rows.push(div().h(1).mx(10).my(5).flex_none().bg(t.border));
+        rows.push(this.railRow(t, w, fillOf(w)));
+      });
     } else {
       const heading = (text, count, color) => h_flex().px(8).pt(4).h(24).gap(6).flex_none().items_center().text_size(11).font_medium()
         .child(div().text_color(color).child(text))
@@ -522,20 +571,36 @@ export default class SpaceTree extends View {
         for (const { w, tab } of pinned) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { section: "pinned", pinned: true, fill: fillOf(w), now }));
         rows.push(div().h(8).flex_none());
       }
-      for (const w of sp) {
+      const spaceRows = (w) => {
         const open = !this.folded.has(w.id);
         const { mine, groups } = shown(w);
         rows.push(this.spaceRow(t, w, fillOf(w), open, mine.length));
-        if (!open) continue;
+        if (!open) return;
         if (!groups) {
           for (const tab of mine) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { pinned: false, fill: fillOf(w), now }));
-          continue;
+          return;
         }
         for (const g of groups) {
           const gOpen = !this.folded.has(g.key);
           rows.push(this.groupRow(t, g, gOpen));
           if (gOpen) for (const tab of g.tabs) rows.push(this.tabRow(t, w, tab, leads.get(tab.id), { pinned: false, fill: fillOf(w), now, nested: true }));
         }
+      };
+      const names = this.machineNames(sp);
+      if (names.length === 1) {
+        for (const w of sp) spaceRows(w);
+      } else {
+        const states = new Map(machines().map((m) => [m.name ?? null, m.layout]));
+        names.forEach((name, i) => {
+          const list = sp.filter((w) => (w.machine ?? null) === name);
+          const state = states.get(name) ?? (name ? "unavailable" : "ready");
+          const open = !this.folded.has(machineKey(name));
+          if (i > 0) rows.push(div().h(6).flex_none());
+          rows.push(this.machineRow(t, name, state, list, open));
+          if (!open) return;
+          for (const w of list) spaceRows(w);
+          if (!list.length && state === "ready") rows.push(div().h(24).pl(30).flex_none().flex().items_center().text_size(11.5).text_color(t.dim).child("No spaces"));
+        });
       }
     }
 
