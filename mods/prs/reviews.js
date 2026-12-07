@@ -126,15 +126,18 @@ async function herdr(command, args) {
   return out;
 }
 
+// What a review agent is told. One line: hc send presses enter after the paste.
+const task = (pr) => `Review this PR (${pr.url}) using /code-review and submit any findings at Medium or higher. If no Medium or blocking issues are found, approve the PR. For Medium findings that aren't blockers, don't approve and wait for me to review it. If you give an approval, say you did so after you do it so I can quickly see it.`;
+
 // Opens the review tab in the configured space (made if missing), in the background.
 // `agent` overrides argv/task (a cheap model and harmless task for testing).
 async function launch(pr, dir, cfg, agent = null) {
   const name = `#${pr.number} ${pr.repoName}`;
-  const argv = agent?.argv ?? (trusted(pr) ? AGENT : AGENT_UNTRUSTED), task = agent?.task ?? `/code-review ${pr.url}`;
+  const argv = agent?.argv ?? (trusted(pr) ? AGENT : AGENT_UNTRUSTED), prompt = agent?.task ?? task(pr);
   const space = spaces().find((s) => s.name === cfg.space && !s.machine);
   const made = space
-    ? await herdr("tab.new", { space: space.id, name, folder: dir, argv, task, focus: false })
-    : await herdr("space.new", { name: cfg.space, tab: name, folder: dir, argv, task, focus: false });
+    ? await herdr("tab.new", { space: space.id, name, folder: dir, argv, task: prompt, focus: false })
+    : await herdr("space.new", { name: cfg.space, tab: name, folder: dir, argv, task: prompt, focus: false });
   if (!made.tab) throw new Error("the new tab's id did not come back");
   return { tab: made.tab, terminal: made.terminal ?? null, space: made.space ?? space?.id ?? null };
 }
@@ -160,7 +163,7 @@ export async function start(pr, step, agent) {
   const { dir, repo, head, made } = await prepare(pr, step, cfg);
   if (pane && dir === rec.dir) {
     step("Sending to agent…");
-    const r = await tool("hc", ["send", pane.terminal, agent?.task ?? `/code-review ${pr.url}`]);
+    const r = await tool("hc", ["send", pane.terminal, agent?.task ?? task(pr)]);
     if (r.code !== 0) throw new Error((r.stderr || r.stdout || "hc send failed").trim());
     save({ ...records(), [pr.url]: { ...rec, author: pr.author, head, at: Date.now() } });
     return;
