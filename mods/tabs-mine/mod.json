@@ -4,5 +4,12 @@
   "cloned_from": {
     "name": "tabs",
     "version": "0.1.16"
-  }
+  },
+  "palette": [
+    {
+      "title": "Toggle PRs panel",
+      "command": "tabs-mine.toggle-prs",
+      "words": "pull requests side panel show hide"
+    }
+  ]
 }
