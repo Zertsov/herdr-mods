@@ -11,8 +11,10 @@
 //   root       where a review starts when the PR's repo has no local clone
 //   worktrees  the folder review worktrees go in, one per PR
 //   clones     { "<github owner>": "<folder of clones named like the repo>" }
+//   prompt     what the review agent is told; "{url}" becomes the PR's URL
 // Paths may start with "~/". Without the file: space "Reviews", root home,
-// worktrees ~/.cache/herdr-prs/reviews, no clones (reviews start in root).
+// worktrees ~/.cache/herdr-prs/reviews, no clones (reviews start in root),
+// prompt "/code-review {url}".
 
 import { exec, home, appHome, panes, readTextFile, run, shared, setShared, spaces } from "herdr";
 import { notFound, trusted } from "./github.js";
@@ -50,7 +52,10 @@ export async function config() {
     throw new Error(`mods/prs/config.json: worktrees must be an absolute folder two or more levels deep and not home, not ${worktrees}`);
   const clones = {};
   for (const [owner, dir] of Object.entries(c.clones ?? {})) clones[owner.toLowerCase()] = expand(String(dir));
-  return { space: String(c.space ?? "Reviews"), root: expand(String(c.root ?? "~")), worktrees, clones };
+  // One line: hc send presses enter after the paste, so a newline would send early.
+  const prompt = String(c.prompt ?? "/code-review {url}").replace(/\s+/g, " ").trim();
+  if (!prompt.includes("{url}")) throw new Error('mods/prs/config.json: prompt must contain "{url}"');
+  return { space: String(c.space ?? "Reviews"), root: expand(String(c.root ?? "~")), worktrees, clones, prompt };
 }
 
 async function git(args, timeout = 60000) {
@@ -126,14 +131,13 @@ async function herdr(command, args) {
   return out;
 }
 
-// What a review agent is told. One line: hc send presses enter after the paste.
-const task = (pr) => `Review this PR (${pr.url}) using /code-review and submit any findings at Medium or higher. If no Medium or blocking issues are found, approve the PR. For Medium findings that aren't blockers, don't approve and wait for me to review it. If you give an approval, say you did so after you do it so I can quickly see it.`;
+const task = (pr, cfg) => cfg.prompt.replaceAll("{url}", pr.url);
 
 // Opens the review tab in the configured space (made if missing), in the background.
 // `agent` overrides argv/task (a cheap model and harmless task for testing).
 async function launch(pr, dir, cfg, agent = null) {
   const name = `#${pr.number} ${pr.repoName}`;
-  const argv = agent?.argv ?? (trusted(pr) ? AGENT : AGENT_UNTRUSTED), prompt = agent?.task ?? task(pr);
+  const argv = agent?.argv ?? (trusted(pr) ? AGENT : AGENT_UNTRUSTED), prompt = agent?.task ?? task(pr, cfg);
   const space = spaces().find((s) => s.name === cfg.space && !s.machine);
   const made = space
     ? await herdr("tab.new", { space: space.id, name, folder: dir, argv, task: prompt, focus: false })
@@ -163,7 +167,7 @@ export async function start(pr, step, agent) {
   const { dir, repo, head, made } = await prepare(pr, step, cfg);
   if (pane && dir === rec.dir) {
     step("Sending to agent…");
-    const r = await tool("hc", ["send", pane.terminal, agent?.task ?? task(pr)]);
+    const r = await tool("hc", ["send", pane.terminal, agent?.task ?? task(pr, cfg)]);
     if (r.code !== 0) throw new Error((r.stderr || r.stdout || "hc send failed").trim());
     save({ ...records(), [pr.url]: { ...rec, author: pr.author, head, at: Date.now() } });
     return;

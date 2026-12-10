@@ -1,0 +1,43 @@
+{
+  "title": "PRs",
+  "file": "config.json",
+  "fields": [
+    {
+      "key": "space",
+      "kind": "text",
+      "label": "Review space",
+      "description": "The space AI review tabs open in. Herdr makes it when it is missing.",
+      "default": "Reviews"
+    },
+    {
+      "key": "prompt",
+      "kind": "multiline",
+      "label": "Review prompt",
+      "description": "What the review agent is told. {url} becomes the PR's URL. Line breaks become spaces.",
+      "default": "/code-review {url}",
+      "must_contain": "{url}"
+    },
+    {
+      "key": "clones",
+      "kind": "map",
+      "label": "Clones",
+      "description": "Where your local clones live, per GitHub owner. Each clone's folder is named like its repo. Reviews check out a worktree from it.",
+      "key_label": "GitHub owner",
+      "value_label": "Folder of clones"
+    },
+    {
+      "key": "worktrees",
+      "kind": "path",
+      "label": "Worktree folder",
+      "description": "One detached worktree per reviewed PR goes here. Clean up deletes only inside this folder.",
+      "default": "~/.cache/herdr-prs/reviews"
+    },
+    {
+      "key": "root",
+      "kind": "path",
+      "label": "Folder without a clone",
+      "description": "Where a review starts when its repo has no local clone.",
+      "default": "~"
+    }
+  ]
+}

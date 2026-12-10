@@ -21,6 +21,7 @@
 !/mods/prs/
 /mods/prs/config.json
 !/mods/tabs-mine/
+!/mods/mod-settings/
 # Written by the app into every mod folder.
 /mods/*/gpui-kit.d.ts
 /mods/*/jsconfig.json

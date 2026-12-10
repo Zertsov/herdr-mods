@@ -10,7 +10,7 @@ const DAY = 86400000;
 
 const FIELDS = `number title url state isDraft isCrossRepository authorAssociation author { login } baseRefName headRefName headRefOid
   mergeable mergeStateStatus reviewDecision repository { nameWithOwner name owner { login } }
-  statusCheckRollup { state }`;
+  statusCheckRollup { state } latestOpinionatedReviews(first: 20) { nodes { state author { login } } }`;
 const SEARCH = `query($q: String!) { search(query: $q, type: ISSUE, first: 50) {
   nodes { ... on PullRequest { ${FIELDS} } } } }`;
 
@@ -47,6 +47,9 @@ async function graphql(query, vars = {}) {
   return body.data;
 }
 
+const reviewers = (n, state) => (n.latestOpinionatedReviews?.nodes ?? [])
+  .filter((r) => r?.state === state && r.author?.login && r.author.login !== n.author?.login).map((r) => r.author.login);
+
 const toPr = (n) => ({
   url: n.url,
   number: n.number,
@@ -60,6 +63,10 @@ const toPr = (n) => ({
   mergeable: n.mergeable, // MERGEABLE | CONFLICTING | UNKNOWN
   mergeState: n.mergeStateStatus, // BEHIND | BLOCKED | CLEAN | DIRTY | DRAFT | HAS_HOOKS | UNKNOWN | UNSTABLE
   review: n.reviewDecision, // APPROVED | CHANGES_REQUESTED | REVIEW_REQUIRED | null
+  // Each reviewer's latest approval or change request (the author's own left out).
+  // reviewDecision is null where the base branch requires no reviews; these are not.
+  approvedBy: reviewers(n, "APPROVED"),
+  changesBy: reviewers(n, "CHANGES_REQUESTED"),
   ci: n.statusCheckRollup?.state ?? null, // SUCCESS | FAILURE | ERROR | PENDING | EXPECTED | null
   repo: n.repository.nameWithOwner,
   repoName: n.repository.name,
@@ -170,6 +177,18 @@ export function stacks(prs) {
 // that has not finished. "mergeable" is GitHub's CLEAN (or HAS_HOOKS): every
 // requirement met. "approved" is approved but still blocked (behind, missing
 // checks). Everything else is waiting for a review.
+// The review verdict on an open PR, for the row's icon: "changes" when anyone's
+// latest review asks for changes, else "approved" when anyone approved, else null.
+// `more`: GitHub still requires another approval. Lists cached before these fields
+// existed have no approvedBy/changesBy: reviewDecision alone decides there.
+export function verdict(pr) {
+  if (pr.state !== "OPEN") return null;
+  const changes = pr.changesBy ?? [], approved = pr.approvedBy ?? [];
+  if (pr.review === "CHANGES_REQUESTED" || changes.length) return { kind: "changes", by: changes, more: false };
+  if (pr.review === "APPROVED" || approved.length) return { kind: "approved", by: approved, more: pr.review === "REVIEW_REQUIRED" };
+  return null;
+}
+
 export function chipKind(pr) {
   if (pr.state === "MERGED") return "merged";
   if (pr.state === "CLOSED") return "closed";

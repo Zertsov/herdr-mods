@@ -7,13 +7,24 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
-import { exec, run, theme, checking } from "herdr";
-import { fetchLists, fetchByUrl, fetchDetail, merge, requestReview, prState, newCommits, stacks, chipKind, trusted, matches } from "./github.js";
+import { exec, run, theme, checking, shared, setShared } from "herdr";
+import { fetchLists, fetchByUrl, fetchDetail, merge, requestReview, prState, newCommits, stacks, chipKind, verdict, trusted, matches } from "./github.js";
 import { detailView, canMerge, mergeButton, mergeNote } from "./detail.js";
 import { records, start, cleanup, tabOf, fillAuthors } from "./reviews.js";
 import { icon, GITHUB, stateLook, chipLook, ago, message, stop } from "./look.js";
 
 const EVERY = 2 * 60000;
+// The last fetched lists, { data, at }, kept in shared state (which outlives the mod).
+// Saving any file in this folder (config.json from Mod settings, say) reloads the mod;
+// a reload shows these at once and refreshes behind them instead of starting empty.
+const CACHE = "prs.cache";
+const LISTS = ["mine", "review", "merged", "tracked"];
+
+function cached() {
+  const c = shared(CACHE), d = c?.data;
+  const ok = d && typeof d === "object" && typeof d.login === "string" && LISTS.every((k) => Array.isArray(d[k])) && Number.isFinite(c.at);
+  return ok ? c : null;
+}
 const SECTIONS = [
   ["mine", "Mine"],
   ["review", "Review requested"],
@@ -25,10 +36,11 @@ const BY_AUTHOR = new Set(["review", "tracked"]);
 
 export default class Prs extends View {
   init(_props, cx) {
-    this.data = null; // { login, mine, review, merged, tracked }
+    const c = cached();
+    this.data = c?.data ?? null; // { login, mine, review, merged, tracked }
     this.error = null;
     this.loading = false;
-    this.at = null;
+    this.at = c?.at ?? null;
     this.busy = {}; // url -> progress text of a review being started
     this.failed = {}; // url -> why the last start failed
     this.moved = {}; // url -> { key: "old..new", n: new commits | null }
@@ -67,6 +79,7 @@ export default class Prs extends View {
         this.data = { ...lists, tracked };
         this.error = null;
         this.at = Date.now();
+        setShared(CACHE, { data: this.data, at: this.at });
         ok = true;
       } catch (e) {
         this.error = message(e);
@@ -292,8 +305,20 @@ export default class Prs extends View {
         .child("open tab").child(svg(icon("arrow-up-right")).size(10))));
   }
 
+  // A check (approved) or a changes icon beside the chip, unless the chip says it already.
+  verdictIcon(pr, kind, t) {
+    const v = verdict(pr);
+    if (!v || kind === "approved" || (v.kind === "changes" && kind === "changes_requested")) return null;
+    const approved = v.kind === "approved";
+    const who = v.by.length ? ` by ${v.by.join(", ")}` : "";
+    const tip = approved ? `Approved${who}${v.more ? " · more approvals required" : ""}` : `Changes requested${who}`;
+    return div().id(`verdict-${pr.url}`).flex_none().flex().items_center().tooltip(tip)
+      .child(svg(icon(approved ? "check" : "changes")).size(12).text_color(approved ? GITHUB.open : t.blocked));
+  }
+
   row(pr, t, login, faded = false) {
     const look = stateLook(pr), kind = chipKind(pr), chip = chipLook(kind, t);
+    const mark = this.verdictIcon(pr, kind, t);
     const rec = records()[pr.url], busy = this.busy[pr.url], failed = this.failed[pr.url];
     const others = pr.author !== login && pr.state === "OPEN";
     // A review still working, or waiting on the person, is not offered again.
@@ -319,6 +344,7 @@ export default class Prs extends View {
           .child(div().flex_none().child(pr.author))
           .child(div().id(`chip-${pr.url}`).flex_none().px(6).h(17).flex().items_center().rounded(9).border_1()
             .border_color(chip.color).text_color(chip.color).text_size(10.5).tooltip(detail).child(chip.label))
+          .when(Boolean(mark), (el) => el.child(mark))
           .child(div().flex_1())
           .when(Boolean(busy), (el) => el.child(h_flex().flex_none().gap(4).items_center()
             .child(svg(icon("spinner")).size(11).text_color(t.working).spin(900)).child(busy)))

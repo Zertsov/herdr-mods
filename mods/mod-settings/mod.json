@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Mod settings",
+  "overlay": { "kind": "dialog", "modal": true, "width": 780, "height": 0.8 },
+  "palette": [
+    { "title": "Mod settings", "command": "mod.open", "args": { "name": "mod-settings" }, "words": "preferences config options prs" }
+  ]
+}

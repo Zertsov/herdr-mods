@@ -2,5 +2,6 @@
   "space": "Reviews",
   "root": "~",
   "worktrees": "~/.cache/herdr-prs/reviews",
-  "clones": { "your-github-org": "~/code" }
+  "clones": { "your-github-org": "~/code" },
+  "prompt": "/code-review {url}"
 }
